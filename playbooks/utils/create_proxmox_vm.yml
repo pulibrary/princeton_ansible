@@ -21,6 +21,15 @@
     # Clone options.
     proxmox_clone_full: true
     proxmox_clone_format: qcow2
+    # Block storages hold raw volumes only, so clones onto them use raw
+    # whatever proxmox_clone_format says.
+    proxmox_raw_only_storage_types:
+      - lvm
+      - lvmthin
+      - zfspool
+      - rbd
+      - iscsi
+      - iscsidirect
     proxmox_clone_timeout: 1800
 
     # VM hardware.
@@ -142,6 +151,31 @@
           The requested VMID or VM name is already assigned to a different VM.
           Choose a unique proxmox_vm_vmid and proxmox_vm_name.
 
+    # Lists every storage rather than asking for one by name: the list needs
+    # only Datastore.Audit, reading a single storage needs Datastore.Allocate.
+    - name: Look up the target storage
+      community.proxmox.proxmox_storage_info:
+      register: proxmox_storage_lookup
+
+    - name: Verify the target storage exists
+      ansible.builtin.assert:
+        that:
+          - proxmox_target_storage in
+            (proxmox_storage_lookup.proxmox_storages | map(attribute='storage'))
+        fail_msg: >-
+          Storage {{ proxmox_target_storage }} was not found. Set
+          proxmox_target_storage to one of
+          {{ proxmox_storage_lookup.proxmox_storages | map(attribute='storage') | join(', ') }}.
+
+    - name: Choose the clone disk format for the target storage
+      ansible.builtin.set_fact:
+        proxmox_clone_disk_format: >-
+          {{ 'raw'
+             if (proxmox_storage_lookup.proxmox_storages
+                 | selectattr('storage', 'equalto', proxmox_target_storage)
+                 | map(attribute='type') | first) in proxmox_raw_only_storage_types
+             else proxmox_clone_format }}
+
     - name: Clone the source into a full VM copy
       community.proxmox.proxmox_kvm:
         clone: "{{ proxmox_source_vm.name }}"
@@ -156,7 +190,7 @@
         storage: "{{ proxmox_target_storage }}"
         full: "{{ proxmox_clone_full }}"
         format: >-
-          {{ proxmox_clone_format if proxmox_clone_full else 'unspecified' }}
+          {{ proxmox_clone_disk_format if proxmox_clone_full else 'unspecified' }}
         timeout: "{{ proxmox_clone_timeout }}"
       when: proxmox_target_id_lookup.proxmox_vms | length == 0
       register: proxmox_clone_result
