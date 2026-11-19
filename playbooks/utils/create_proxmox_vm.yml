@@ -13,9 +13,14 @@
     # proxmox_vm_vmid: 1200
     # proxmox_vm_name: sandbox-example1
 
-    # PUL Proxmox cluster defaults.
-    proxmox_target_node: lib-pxserv01a
-    proxmox_target_storage: Lib-Storage-VMs
+    # proxmox_target_node defaults to the source VM's node.
+    # proxmox_target_storage defaults to the cluster's shared LVM storage
+    # below, so the VM can move between nodes, or for a cluster not listed to
+    # the storage holding the source's proxmox_vm_disk. Set either in Tower to
+    # place the clone elsewhere.
+    proxmox_default_storages:
+      pve-sandbox.lib.princeton.edu: hp3par-lvm01
+      pve-staging.lib.princeton.edu: pve-stg-vol_01
     proxmox_vm_bridge: vmbr0
 
     # Clone options.
@@ -119,6 +124,17 @@
       ansible.builtin.set_fact:
         proxmox_source_vm: "{{ proxmox_source_lookup.proxmox_vms[0] }}"
 
+    # The disk is configured as "<storage>:<volume>,<options>".
+    - name: Default the target node and storage to the source VM's
+      ansible.builtin.set_fact:
+        proxmox_target_node: >-
+          {{ proxmox_target_node | default(proxmox_source_vm.node, true) }}
+        proxmox_target_storage: >-
+          {{ proxmox_target_storage
+             | default(proxmox_default_storages[proxmox_api_host], true)
+             | default((proxmox_source_vm.config[proxmox_vm_disk]
+                        | default('')).split(':') | first, true) }}
+
     - name: Look up the requested target VMID
       community.proxmox.proxmox_vm_info:
         vmid: "{{ proxmox_vm_vmid | int }}"
@@ -163,7 +179,8 @@
           - proxmox_target_storage in
             (proxmox_storage_lookup.proxmox_storages | map(attribute='storage'))
         fail_msg: >-
-          Storage {{ proxmox_target_storage }} was not found. Set
+          Storage '{{ proxmox_target_storage }}' was not found, or the source
+          VM has no {{ proxmox_vm_disk }} disk to take it from. Set
           proxmox_target_storage to one of
           {{ proxmox_storage_lookup.proxmox_storages | map(attribute='storage') | join(', ') }}.
 
