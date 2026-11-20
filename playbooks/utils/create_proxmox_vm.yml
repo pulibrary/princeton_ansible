@@ -9,9 +9,26 @@
   vars:
 
     # Required deployment variables. Supply these with -e or a vars file.
-    # proxmox_template_vmid: 1002
-    # proxmox_vm_vmid: 1200
+    # proxmox_template_vmid: 9002
+    # proxmox_vm_group: Sandboxes
     # proxmox_vm_name: sandbox-example1
+    # proxmox_vm_vmid defaults to the VM already named proxmox_vm_name in the
+    # group's range, or else the range's first free VMID.
+    # proxmox_vm_vmid: 8200
+
+    # VMID ranges. Each group owns its base through base + 999. The keys are
+    # the choices for the proxmox_vm_group survey question in Tower.
+    proxmox_vmid_ranges:
+      OPS: 1000
+      Shared: 2000
+      Windows: 3000
+      CDH: 4000
+      DACS: 5000
+      DLS: 6000
+      RDSS: 7000
+      Sandboxes: 8000
+      Templates: 9000
+    proxmox_vmid_range_size: 1000
 
     # proxmox_target_node defaults to the source VM's node.
     # proxmox_target_storage defaults to the cluster's shared LVM storage
@@ -87,19 +104,64 @@
       ansible.builtin.assert:
         that:
           - proxmox_template_vmid is defined
-          - proxmox_vm_vmid is defined
+          - proxmox_vm_group | default('') in proxmox_vmid_ranges
           - proxmox_vm_name is defined
           - proxmox_vm_name | length > 0
-          - proxmox_template_vmid | int != proxmox_vm_vmid | int
           - proxmox_api_host | length > 0
           - proxmox_api_user | length > 0
           - proxmox_api_token_id | length > 0
           - proxmox_api_token_secret | length > 0
         fail_msg: >-
-          Set proxmox_template_vmid, proxmox_vm_vmid, and proxmox_vm_name.
+          Set proxmox_template_vmid and proxmox_vm_name, and set
+          proxmox_vm_group to one of
+          {{ proxmox_vmid_ranges.keys() | join(', ') }}.
           proxmox_api_host, proxmox_api_user, proxmox_api_token_id, and
           proxmox_api_token_secret come from the Tower credential for this
           environment; proxmox_tower_api_user.yml creates the token.
+
+    - name: Work out the group's VMID range
+      ansible.builtin.set_fact:
+        proxmox_vmid_min: "{{ proxmox_vmid_ranges[proxmox_vm_group] | int }}"
+        proxmox_vmid_max: >-
+          {{ proxmox_vmid_ranges[proxmox_vm_group] | int
+             + proxmox_vmid_range_size | int - 1 }}
+
+    # A blank Tower survey answer arrives as an empty string or not at all.
+    # VMs and containers share one VMID space, so look at both.
+    - name: List every VMID in the cluster
+      community.proxmox.proxmox_vm_info:
+        type: all
+      register: proxmox_all_vms_lookup
+      when: proxmox_vm_vmid | default('') | string | length == 0
+
+    - name: Reuse the VM's VMID or take the first free one in the range
+      ansible.builtin.set_fact:
+        proxmox_vm_vmid: >-
+          {{ (proxmox_all_vms_lookup.proxmox_vms
+              | selectattr('name', 'equalto', proxmox_vm_name)
+              | map(attribute='vmid') | map('int')
+              | select('ge', proxmox_vmid_min | int)
+              | select('le', proxmox_vmid_max | int)
+              | list)
+             | default(range(proxmox_vmid_min | int, proxmox_vmid_max | int + 1)
+                       | reject('in', proxmox_all_vms_lookup.proxmox_vms
+                                      | map(attribute='vmid') | map('int')
+                                      | list)
+                       | list, true)
+             | first | default('') }}
+      when: proxmox_vm_vmid | default('') | string | length == 0
+
+    - name: Verify the VMID is in the group's range
+      ansible.builtin.assert:
+        that:
+          - proxmox_vm_vmid | string | length > 0
+          - proxmox_vm_vmid | int >= proxmox_vmid_min | int
+          - proxmox_vm_vmid | int <= proxmox_vmid_max | int
+          - proxmox_template_vmid | int != proxmox_vm_vmid | int
+        fail_msg: >-
+          VMID '{{ proxmox_vm_vmid }}' is not usable for {{ proxmox_vm_group }},
+          which owns {{ proxmox_vmid_min }}-{{ proxmox_vmid_max }}, or that
+          range is full.
 
     - name: Look up the source template or stopped source VM
       community.proxmox.proxmox_vm_info:
