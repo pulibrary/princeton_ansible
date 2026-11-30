@@ -197,6 +197,38 @@ To check by hand:
 SELECT database, table, zookeeper_path FROM system.replicas WHERE is_readonly;
 ```
 
+## Collector restart after ClickHouse restarts
+
+When ClickHouse restarts, the collector keeps its connections to the old
+pod. Inserts time out (`couldn't PrepareBatch for inserting resource
+fingerprints :context deadline exceeded`), the exporter queue fills
+(`sending queue is full`) and logs are dropped, while every pod stays
+`Running`. Production lost ingestion this way on 30 November 2026 after the
+`system.zookeeper_log` change restarted ClickHouse; restarting only the
+collector fixed it.
+
+With `signoz_collector_restart_after_clickhouse` (default `true`) the role:
+
+1. Records the ClickHouse pod's UID and container restart count, and the
+   ClickHouseInstallation's `metadata.generation`, before Helm.
+2. If the generation changed, waits for the CHI `status.status` to be
+   `Completed` (`signoz_clickhouse_reconcile_retries` ×
+   `signoz_clickhouse_reconcile_delay`, 15 minutes by default). Helm
+   `--wait` does not cover ClickHouse, because the operator rebuilds the pod
+   after Helm returns. The readiness check and replica restore then run
+   against the new pod.
+3. After the replica restore, restarts `signoz_collector_deployment` and
+   waits for the rollout if the UID or restart count changed, or if any
+   replica needed restoring.
+
+A run that leaves ClickHouse alone does not restart the collector. In check
+mode nothing is restarted.
+
+If the operator has not yet started applying a changed spec when step 2
+checks, the status still reads `Completed` from before and the role moves
+on. The collector watchdog remains the backstop for that case and for
+ClickHouse restarts that happen outside the role.
+
 ## Collector telemetry and SigNoz alerts
 
 The chart's default collector serves its own metrics only on `localhost:8888`

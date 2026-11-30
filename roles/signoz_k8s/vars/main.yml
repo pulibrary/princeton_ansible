@@ -71,3 +71,28 @@ signoz_alert_rules:
       target: "{{ signoz_alert_queue_utilization_ratio }}"
       matchType: all_the_times
       alertOnAbsent: true
+
+# Pod UID and ClickHouse container restart count; either changes when
+# ClickHouse restarts.
+signoz_clickhouse_identity_argv:
+  - "{{ signoz_microk8s_bin }}"
+  - kubectl
+  - --request-timeout=10s
+  - -n
+  - "{{ signoz_namespace }}"
+  - get
+  - pod
+  - "{{ signoz_clickhouse_pod }}"
+  - -o
+  - 'jsonpath={.metadata.uid}/{.status.containerStatuses[?(@.name=="clickhouse")].restartCount}'
+signoz_chi_generation_argv:
+  - "{{ signoz_microk8s_bin }}"
+  - kubectl
+  - --request-timeout=10s
+  - -n
+  - "{{ signoz_namespace }}"
+  - get
+  - chi
+  - "{{ signoz_clickhouse_chi_name }}"
+  - -o
+  - jsonpath={.metadata.generation}
