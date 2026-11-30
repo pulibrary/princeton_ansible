@@ -13,6 +13,35 @@
     state: absent
   when: gitlab_repo_file.stat.exists
 
+- name: GitLab | Install locales package
+  ansible.builtin.apt:
+    name: locales
+    state: present
+    update_cache: true
+
+- name: GitLab | List generated locales
+  ansible.builtin.command: locale -a
+  register: gitlab_available_locales
+  changed_when: false
+
+# locale -a reports "en_US.UTF-8" as "en_US.utf8"
+- name: GitLab | Generate locale {{ gitlab_locale }}
+  ansible.builtin.command: locale-gen {{ gitlab_locale }}
+  changed_when: true
+  when: >-
+    (gitlab_locale | lower | replace('-', ''))
+    not in (gitlab_available_locales.stdout_lines | map('lower') | map('replace', '-', '') | list)
+
+- name: GitLab | Set system default locale to {{ gitlab_locale }}
+  ansible.builtin.lineinfile:
+    path: /etc/default/locale
+    regexp: "^LANG="
+    line: "LANG={{ gitlab_locale }}"
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+
 - name: GitLab | Install APT prerequisites
   ansible.builtin.apt:
     name:
@@ -121,6 +150,8 @@
     force_apt_get: true
   environment:
     DEBIAN_FRONTEND: noninteractive
+    LANG: "{{ gitlab_locale }}"
+    LC_ALL: "{{ gitlab_locale }}"
 
 - name: GitLab | Copy GitLab configuration file
   ansible.builtin.template:
