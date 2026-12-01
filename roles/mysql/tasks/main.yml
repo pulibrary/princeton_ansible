@@ -150,19 +150,47 @@
     - mysql_password_login.version is not defined
     - mysql_passwordless_login.version is not defined
 
-- name: MySQL | Set the root password
-  ansible.mysql.mysql_user:
+# root@localhost accepts either the OS root user over the socket or the vaulted
+# password. /etc/mysql/debian-start logs in as root with no password on every
+# service start, so a password-only root makes its table checks and upgrades
+# fail with "Access denied". mysql_user cannot express "VIA ... OR ...", and
+# would replace this with a password-only login, hence the raw SQL.
+- name: MySQL | Read how root@localhost authenticates
+  ansible.mysql.mysql_query:
     login_unix_socket: "{{ mysql_socket }}"
     login_user: root
-    login_host: localhost
     login_password: "{{ mysql_root_password if mysql_password_login.version is defined else '' }}"
-    name: 'root'
-    password: "{{ mysql_root_password }}"
+    query: >-
+      SELECT JSON_SEARCH(Priv, 'one', 'unix_socket') IS NOT NULL AS has_socket,
+             JSON_SEARCH(Priv, 'one', PASSWORD(%s)) IS NOT NULL AS has_password
+      FROM mysql.global_priv WHERE User = 'root' AND Host = 'localhost'
+    positional_args:
+      - "{{ mysql_root_password }}"
+  register: mysql_root_auth
+  changed_when: false
   no_log: true
   when:
     - running_on_server
     - mysql_server
     - mysql_password_login.version is defined or mysql_passwordless_login.version is defined
+
+- name: MySQL | Let root log in over the socket or with its password
+  ansible.mysql.mysql_query:
+    login_unix_socket: "{{ mysql_socket }}"
+    login_user: root
+    login_password: "{{ mysql_root_password if mysql_password_login.version is defined else '' }}"
+    query: >-
+      ALTER USER 'root'@'localhost'
+      IDENTIFIED VIA unix_socket OR mysql_native_password USING PASSWORD(%s)
+    positional_args:
+      - "{{ mysql_root_password }}"
+  no_log: true
+  when:
+    - running_on_server
+    - mysql_server
+    - mysql_root_auth.query_result is defined
+    - not (mysql_root_auth.query_result[0][0].has_socket | bool
+           and mysql_root_auth.query_result[0][0].has_password | bool)
 
 # Not sure why we still have this - believe it may have been required for MariaDB as a clustered system
 # - name: MySQL | remove unix_plugin
@@ -242,11 +270,12 @@
     login_unix_socket: "{{ mysql_socket }}"
     login_user: root
     login_password: "{{ mysql_root_password }}"
+  # localhost is left out: root@localhost is set above with socket login too,
+  # which mysql_user would strip on a password change.
   loop:
     - "{{ ansible_facts['hostname'] }}"
     - 127.0.0.1
     - ::1
-    - localhost
   when:
     - running_on_server
     - mysql_server
