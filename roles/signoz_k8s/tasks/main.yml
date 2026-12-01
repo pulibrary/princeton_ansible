@@ -195,6 +195,25 @@
 - name: Write SigNoz Helm values
   ansible.builtin.include_tasks: values.yml
 
+# Recorded before Helm so the role can tell afterwards whether ClickHouse
+# was restarted (a new pod UID or a higher container restart count) and
+# whether the ClickHouseInstallation spec changed. Empty when absent.
+- name: SigNoz | Record ClickHouse pod identity before Helm
+  ansible.builtin.command:
+    argv: "{{ signoz_clickhouse_identity_argv }}"
+  register: signoz_clickhouse_identity_before
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: SigNoz | Record ClickHouseInstallation generation before Helm
+  ansible.builtin.command:
+    argv: "{{ signoz_chi_generation_argv }}"
+  register: signoz_chi_generation_before
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
 - name: Add SigNoz Helm repo
   ansible.builtin.command: "microk8s helm3 repo add {{ signoz_chart_repo_name }} {{ signoz_chart_repo_url }}"
   register: signoz_helm_repo_add
@@ -312,6 +331,39 @@
   until: signoz_clickhouse_pvc_bound.stdout == "Bound," ~ signoz_clickhouse_local_pv_name
   when: signoz_clickhouse_local_storage_enabled | default(false) | bool
 
+# Helm --wait does not cover ClickHouse: the operator rebuilds its pod after
+# Helm returns. When the spec changed, wait for the operator to finish so
+# the readiness check, replica restore and restart check below see the new
+# pod rather than the old one.
+- name: SigNoz | Read ClickHouseInstallation generation after Helm
+  ansible.builtin.command:
+    argv: "{{ signoz_chi_generation_argv }}"
+  register: signoz_chi_generation_after
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: SigNoz | Wait for the operator to apply the ClickHouseInstallation
+  ansible.builtin.command:
+    argv:
+      - "{{ signoz_microk8s_bin }}"
+      - kubectl
+      - --request-timeout=10s
+      - -n
+      - "{{ signoz_namespace }}"
+      - get
+      - chi
+      - "{{ signoz_clickhouse_chi_name }}"
+      - -o
+      - jsonpath={.status.status}
+  register: signoz_chi_reconcile
+  changed_when: false
+  check_mode: false
+  retries: "{{ signoz_clickhouse_reconcile_retries }}"
+  delay: "{{ signoz_clickhouse_reconcile_delay }}"
+  until: signoz_chi_reconcile.stdout == "Completed"
+  when: signoz_chi_generation_after.stdout != signoz_chi_generation_before.stdout
+
 - name: SigNoz | Check ClickHouse pod readiness
   ansible.builtin.command:
     argv:
@@ -337,6 +389,53 @@
 - name: SigNoz | Restore missing ClickHouse replica metadata
   ansible.builtin.include_tasks: replica_restore.yml
   when: signoz_clickhouse_replica_restore_enabled | bool
+
+# After ClickHouse restarts, the collector keeps its connections to the old
+# pod: inserts time out ("couldn't PrepareBatch ... context deadline
+# exceeded"), its queue fills and logs are dropped while the pod stays
+# Running. Restarting only the collector restores ingestion.
+- name: SigNoz | Read ClickHouse pod identity after Helm
+  ansible.builtin.command:
+    argv: "{{ signoz_clickhouse_identity_argv }}"
+  register: signoz_clickhouse_identity_after
+  changed_when: false
+  check_mode: false
+  when: signoz_collector_restart_after_clickhouse | bool
+
+- name: SigNoz | Restart the collector after ClickHouse restarted
+  ansible.builtin.command:
+    argv:
+      - "{{ signoz_microk8s_bin }}"
+      - kubectl
+      - -n
+      - "{{ signoz_namespace }}"
+      - rollout
+      - restart
+      - "deployment/{{ signoz_collector_deployment }}"
+  changed_when: true
+  when:
+    - signoz_collector_restart_after_clickhouse | bool
+    - >-
+      signoz_clickhouse_identity_after.stdout != signoz_clickhouse_identity_before.stdout
+      or (signoz_replica_missing.stdout_lines | default([]) | length > 0)
+
+- name: SigNoz | Wait for the collector rollout
+  ansible.builtin.command:
+    argv:
+      - "{{ signoz_microk8s_bin }}"
+      - kubectl
+      - -n
+      - "{{ signoz_namespace }}"
+      - rollout
+      - status
+      - "deployment/{{ signoz_collector_deployment }}"
+      - "--timeout={{ signoz_collector_rollout_timeout }}"
+  changed_when: false
+  when:
+    - signoz_collector_restart_after_clickhouse | bool
+    - >-
+      signoz_clickhouse_identity_after.stdout != signoz_clickhouse_identity_before.stdout
+      or (signoz_replica_missing.stdout_lines | default([]) | length > 0)
 
 - name: Wait for SigNoz service
   ansible.builtin.command: "microk8s kubectl -n {{ signoz_namespace }} get svc {{ signoz_release_name }}"
