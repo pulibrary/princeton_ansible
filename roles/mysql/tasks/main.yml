@@ -32,12 +32,27 @@
   ansible.builtin.deb822_repository:
     name: mariadb
     types: [deb]
-    uris: https://dlm.mariadb.com/repo/mariadb-server/11.rolling/repo/ubuntu
+    uris: "https://dlm.mariadb.com/repo/mariadb-server/{{ mysql_mariadb_series }}/repo/ubuntu"
     suites: ["{{ ansible_facts['distribution_release'] }}"]
     components: [main]
     architectures: [amd64, arm64]
     state: present
   register: mysql_mariadb_repo_added
+
+# Ubuntu ships its own MariaDB, and our pulmirror sources carry priority 600,
+# which beats the MariaDB repository's default 500. Without this pin apt picks
+# Ubuntu's build and the repository above is never used.
+- name: MySQL | Prefer packages from the MariaDB repository
+  ansible.builtin.copy:
+    dest: /etc/apt/preferences.d/mariadb.pref
+    content: |
+      # Managed by Ansible
+      Package: *
+      Pin: release o=MariaDB
+      Pin-Priority: {{ mysql_mariadb_pin_priority }}
+    owner: root
+    group: root
+    mode: '0644'
 
 - name: MySQL | Update apt cache after adding MariaDB repository
   ansible.builtin.command: apt-get update
