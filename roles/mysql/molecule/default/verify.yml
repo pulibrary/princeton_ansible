@@ -33,6 +33,16 @@
     vars:
       config: "{{ server_config.content | b64decode }}"
 
+  - name: Test that the server keeps the pre-11.8 collation
+    ansible.builtin.assert:
+      that:
+        - "'character-set-server = utf8mb4' in config"
+        - "'collation-server = utf8mb4_general_ci' in config"
+        - "'character_set_collations = utf8mb4=utf8mb4_general_ci,utf8mb3=utf8mb3_general_ci' in config"
+      fail_msg: "MariaDB would fall back to the 11.8 uca1400 collation defaults"
+    vars:
+      config: "{{ server_config.content | b64decode }}"
+
   - name: Check the log directory
     ansible.builtin.stat:
       path: /var/log/mysql
