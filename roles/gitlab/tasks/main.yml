@@ -132,6 +132,26 @@
   environment:
     DEBIAN_FRONTEND: noninteractive
 
+# Newer base images ship "AllowUsers pulsys", which makes sshd refuse the git
+# user before GitLab ever sees the key, so git-over-SSH fails with
+# "Permission denied (publickey,password)".
+- name: GitLab | Check for the pulsys-only AllowUsers drop-in
+  ansible.builtin.stat:
+    path: /etc/ssh/sshd_config.d/99-allowusers-pulsys.conf
+  register: gitlab_allowusers_file
+
+- name: GitLab | Allow the git user to SSH for git-over-SSH
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config.d/99-allowusers-pulsys.conf
+    backrefs: true
+    regexp: '^AllowUsers(.*?)( ?)(git)?$'
+    line: 'AllowUsers\1 git'
+    validate: /usr/sbin/sshd -t -f %s
+  when:
+    - running_on_server
+    - gitlab_allowusers_file.stat.exists
+  notify: Restart sshd
+
 # Install a snap with classic confinement
 - name: Gitlab | Install certbot with option --classic
   ansible.builtin.command: snap install --classic certbot
