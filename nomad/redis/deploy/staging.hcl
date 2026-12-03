@@ -215,7 +215,7 @@ job "redis-staging" {
         # We were the primary and still have our data, so stay primary.
         elif [ "$LEADER" = "$NOMAD_IP_redis" ] && [ -d /data/appendonlydir ]; then
           cp /local/redis.conf /alloc/data/redis.conf
-        # Not safe to start yet, so try again.
+        # Not safe to start yet (we think we're primary, but have no data), so don't reboot and let Nomad restart us.
         else
           exit 1
         fi
