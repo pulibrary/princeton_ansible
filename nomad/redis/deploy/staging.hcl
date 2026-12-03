@@ -208,6 +208,9 @@ job "redis-staging" {
         elif [ -n "$LEADER" ] && [ "$LEADER" != "$NOMAD_IP_redis" ]; then
           { cat /local/redis.conf; echo "replicaof $LEADER 6379"; } > /alloc/data/redis.conf
           # If the primary is up, make the sentinels relearn the cluster.
+          # This is just an opportunity to reset everything, just in case something's gone wrong somehow.
+          # Maybe a client got destroyed and never came back or something, this just makes sure every sentinel re-fetches from primary to wipe
+          # any stale knowledge at startup.
           redis-cli -h $LEADER ping | grep -q PONG && for s in $SENTINELS; do redis-cli -h $s -p 26379 SENTINEL RESET redis-staging; done
         # We were the primary and still have our data, so stay primary.
         elif [ "$LEADER" = "$NOMAD_IP_redis" ] && [ -d /data/appendonlydir ]; then
