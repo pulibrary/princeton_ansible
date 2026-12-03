@@ -9,6 +9,12 @@ job "static-sites-staging" {
   type        = "service"
   node_pool   = "staging"
 
+  # Force Nomad to deploy this to pull a new nginx version every time.
+  # See https://danielabaron.me/blog/nomad-tips-and-tricks/#always-deploy-a-new-job-version for this tip.
+  meta {
+    run_uuid = "${uuidv4()}"
+  }
+
   group "web" {
     count = 2
 
@@ -77,7 +83,7 @@ job "static-sites-staging" {
       }
 
       config {
-        image = "docker.io/nginxinc/nginx-unprivileged:stable"
+        image = "docker.io/nginx/nginx-unprivileged:stable"
         # Force Docker to re-pull the image when the job re-deploys, which should be every week when the boxes reboot.
         # Should keep us auto-updated.
         force_pull = true
