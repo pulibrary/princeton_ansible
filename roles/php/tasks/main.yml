@@ -28,13 +28,33 @@
     uris: https://packages.sury.org/php/
     suites: ["{{ ansible_facts['distribution_release'] }}"]
     components: [main]
+    # deb822_repository fetches the key and scopes it to this repository,
+    # replacing the deprecated apt_key, which trusted it for every source.
+    signed_by: https://packages.sury.org/php/apt.gpg
     state: present
 
-- name: Add the Sury.org GPG key
-  ansible.builtin.apt_key:
-    url: https://packages.sury.org/php/apt.gpg
-    state: present
-  become: true
+# Left behind when a host had PHP pinned to the Ubuntu archive. Its priority
+# 1001 would keep apt from ever choosing the Sury builds.
+- name: Php | Remove the Ubuntu archive PHP pin
+  ansible.builtin.file:
+    path: /etc/apt/preferences.d/php-ubuntu.pref
+    state: absent
+
+# 99-pulmirror.pref gives everything from pulmirror priority 600, which beats
+# Sury's default 500, so apt would keep installing Ubuntu's PHP. Raise the PHP
+# stack from Sury above it. libapache2-mod-php is listed with the rest so it
+# never ends up on a different build from php-common and gets removed.
+- name: Php | Prefer Sury for the PHP stack
+  ansible.builtin.copy:
+    dest: /etc/apt/preferences.d/php-sury.pref
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible (roles/php). Local changes will be overwritten.
+      Package: php-common php{{ php_version }} php{{ php_version }}-* libapache2-mod-php{{ php_version }}
+      Pin: origin packages.sury.org
+      Pin-Priority: 700
 
 - name: Php | Clean apt cache
   ansible.builtin.command: apt-get clean
@@ -67,6 +87,30 @@
     name: ["php{{ php_version }}", "php{{ php_version }}-dev", "php{{ php_version }}-curl", "php{{ php_version }}-gd", "php{{ php_version }}-zip"]
     state: present
   tags: ['skip_ansible_lint']
+  notify: restart {{ php_webserver }}
+
+- name: Php | Gather installed packages
+  ansible.builtin.package_facts:
+    manager: apt
+
+# Move any PHP package still on a non-Sury build (for example Ubuntu's) to Sury
+# together with the rest of the stack. Upgrading them one at a time leaves
+# libapache2-mod-php depending on a php-common version that is gone, and apt
+# removes the Apache module.
+- name: Php | Find PHP packages not built by Sury
+  ansible.builtin.set_fact:
+    php_non_sury_packages: >-
+      {{ ansible_facts.packages | dict2items
+         | selectattr('key', 'match', '^(php-common|php' ~ (php_version | regex_escape) ~ '(-.*)?|libapache2-mod-php' ~ (php_version | regex_escape) ~ ')$')
+         | rejectattr('value.0.version', 'search', 'debsuryorg|deb\.sury\.org')
+         | map(attribute='key') | list }}
+
+- name: Php | Move the PHP stack to Sury in one transaction
+  ansible.builtin.apt:
+    name: "{{ php_non_sury_packages }}"
+    state: latest
+    only_upgrade: true
+  when: php_non_sury_packages | length > 0
   notify: restart {{ php_webserver }}
 
 - name: Php | Install datadog trace php repository
