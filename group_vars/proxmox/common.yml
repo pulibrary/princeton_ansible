@@ -45,6 +45,13 @@ veeam_proxmox_user_password: "{{ vault_veeam_service_password | default('') }}"
 # nowhere else. The playbook resolves every server in that group first.
 proxmox_cluster_group: proxmox_servers
 ssh_ca_permit_root_login: "no"
+
+# Extra addresses root may log in from, added after the resolved peers. Used
+# for addresses DNS does not know, such as a dedicated migration network. Empty
+# here; set per environment in group_vars/proxmox/<runtime_env>.yml.
+proxmox_extra_root_login_addresses: []
+
 ssh_ca_root_login_addresses: >-
-  {{ proxmox_cluster_peers.stdout_lines | default([])
-     | map('split') | map('first') | unique | list }}
+  {{ (proxmox_cluster_peers.stdout_lines | default([])
+      | map('split') | map('first') | unique | list)
+     + proxmox_extra_root_login_addresses }}
