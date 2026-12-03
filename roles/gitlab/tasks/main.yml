@@ -13,6 +13,35 @@
     state: absent
   when: gitlab_repo_file.stat.exists
 
+- name: GitLab | Install locales package
+  ansible.builtin.apt:
+    name: locales
+    state: present
+    update_cache: true
+
+- name: GitLab | List generated locales
+  ansible.builtin.command: locale -a
+  register: gitlab_available_locales
+  changed_when: false
+
+# locale -a reports "en_US.UTF-8" as "en_US.utf8"
+- name: GitLab | Generate locale {{ gitlab_locale }}
+  ansible.builtin.command: locale-gen {{ gitlab_locale }}
+  changed_when: true
+  when: >-
+    (gitlab_locale | lower | replace('-', ''))
+    not in (gitlab_available_locales.stdout_lines | map('lower') | map('replace', '-', '') | list)
+
+- name: GitLab | Set system default locale to {{ gitlab_locale }}
+  ansible.builtin.lineinfile:
+    path: /etc/default/locale
+    regexp: "^LANG="
+    line: "LANG={{ gitlab_locale }}"
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+
 - name: GitLab | Install APT prerequisites
   ansible.builtin.apt:
     name:
@@ -103,6 +132,26 @@
   environment:
     DEBIAN_FRONTEND: noninteractive
 
+# Newer base images ship "AllowUsers pulsys", which makes sshd refuse the git
+# user before GitLab ever sees the key, so git-over-SSH fails with
+# "Permission denied (publickey,password)".
+- name: GitLab | Check for the pulsys-only AllowUsers drop-in
+  ansible.builtin.stat:
+    path: /etc/ssh/sshd_config.d/99-allowusers-pulsys.conf
+  register: gitlab_allowusers_file
+
+- name: GitLab | Allow the git user to SSH for git-over-SSH
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config.d/99-allowusers-pulsys.conf
+    backrefs: true
+    regexp: '^AllowUsers(.*?)( ?)(git)?$'
+    line: 'AllowUsers\1 git'
+    validate: /usr/sbin/sshd -t -f %s
+  when:
+    - running_on_server
+    - gitlab_allowusers_file.stat.exists
+  notify: Restart sshd
+
 # Install a snap with classic confinement
 - name: Gitlab | Install certbot with option --classic
   ansible.builtin.command: snap install --classic certbot
@@ -110,17 +159,22 @@
   when: running_on_server
 
 - name: Gitlab | update acme certificates for {{ domain_name }}
-  ansible.builtin.command: /snap/bin/certbot certonly --standalone --non-interactive --agree-tos --email lsupport@princeton.edu --server https://acme-us.certinext.io/v1/directory --eab-kid {{ vault_gitlab_certinext_acme_kid }} --eab-hmac-key {{ vault_gitlab_certinext_acme_eab_hmac_key }} --domain {{ domain_name }}.princeton.edu --cert-name {{ domain_name }}
+  ansible.builtin.command: /snap/bin/certbot certonly --standalone --non-interactive --agree-tos --email lsupport@princeton.edu --server https://acme-us.certinext.io/v1/directory --eab-kid {{ vault_gitlab_certinext_acme_kid }} --eab-hmac-key {{ vault_gitlab_certinext_acme_eab_hmac_key }} --domain {{ domain_name }} --cert-name {{ domain_name }}
+  register: gitlab_certbot
+  changed_when: "'no action taken' not in gitlab_certbot.stdout"
+  notify: Hup gitlab nginx
   when: running_on_server
 
 - name: GitLab | Install CE package
   ansible.builtin.apt:
-    name: gitlab-ce
+    name: "gitlab-ce{{ ('=' ~ gitlab_version) if gitlab_version else '' }}"
     state: present
     update_cache: true
     force_apt_get: true
   environment:
     DEBIAN_FRONTEND: noninteractive
+    LANG: "{{ gitlab_locale }}"
+    LC_ALL: "{{ gitlab_locale }}"
 
 - name: GitLab | Copy GitLab configuration file
   ansible.builtin.template:
