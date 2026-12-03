@@ -115,6 +115,15 @@ otel_receivers:
           parse_from: attributes.span_id
         on_error: send
 
+      # Every field is already an attribute, so storing the raw JSON line as
+      # the body as well doubles each record. Keep a one-line summary instead.
+      # A line missing one of these fields keeps its original body.
+      - type: add
+        id: summarize_nginxplus_access_body
+        field: body
+        value: 'EXPR(attributes.method + " " + attributes.host + attributes.uri + " " + attributes.status)'
+        on_error: send
+
       - type: add
         field: attributes.log_type
         value: nginxplus_access
@@ -175,6 +184,121 @@ otel_receivers:
         field: attributes.service_name
         value: nginxplus-lb
 
+  # The GitLab staging vhost writes its own access and error logs, which the
+  # receivers above never read. Its access format differs from the main one
+  # ("time" instead of "timestamp", numeric status, no host), so normalise it
+  # to the same attributes and log_type the main access receiver produces.
+  filelog/nginxplus-gitlab-staging-access:
+    include:
+      - /var/log/nginx/gitlab_staging_access.log
+    start_at: end
+    include_file_path: true
+    include_file_name: true
+    operators:
+      - type: json_parser
+        id: parse_gitlab_staging_access_json
+        parse_from: body
+
+      - type: time_parser
+        parse_from: attributes.time
+        layout_type: gotime
+        layout: "2006-01-02T15:04:05Z07:00"
+        on_error: send
+
+      - type: add
+        id: stringify_gitlab_staging_status
+        field: attributes.status
+        value: 'EXPR(string(attributes.status))'
+        on_error: send
+
+      - type: add
+        field: attributes.host
+        value: gitlab-staging.lib.princeton.edu
+
+      - type: regex_parser
+        id: parse_gitlab_staging_access_status
+        parse_from: attributes.status
+        regex: '^(?P<status_class>[1-5])\d\d$'
+        severity:
+          parse_from: attributes.status_class
+          mapping:
+            info:
+              - "1"
+              - "2"
+              - "3"
+            warn: "4"
+            error: "5"
+        on_error: send
+
+      - type: add
+        id: summarize_gitlab_staging_access_body
+        field: body
+        value: 'EXPR(attributes.method + " " + attributes.host + attributes.uri + " " + attributes.status)'
+        on_error: send
+
+      - type: add
+        field: attributes.log_type
+        value: nginxplus_access
+
+      - type: add
+        field: attributes.service_name
+        value: nginxplus-lb
+
+      - type: add
+        field: attributes.vhost
+        value: gitlab_staging
+
+  # The vhost error log is plain text, not JSON, e.g.
+  # 2026/12/02 21:33:44 [error] 123#123: *456 upstream SSL certificate ...
+  # The load balancers run in UTC, which is the zone nginx writes in.
+  filelog/nginxplus-gitlab-staging-error:
+    include:
+      - /var/log/nginx/gitlab_staging_error.log
+    start_at: end
+    include_file_path: true
+    include_file_name: true
+    operators:
+      - type: regex_parser
+        id: parse_gitlab_staging_error
+        parse_from: body
+        regex: '^(?P<timestamp>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) \[(?P<level>[a-z]+)\] (?P<pid>\d+)#(?P<tid>\d+): (?P<msg>.*)$'
+        timestamp:
+          parse_from: attributes.timestamp
+          layout_type: gotime
+          layout: "2006/01/02 15:04:05"
+          location: UTC
+        severity:
+          parse_from: attributes.level
+          mapping:
+            debug: debug
+            info:
+              - info
+              - notice
+            warn: warn
+            error: error
+            fatal:
+              - crit
+              - alert
+              - emerg
+        on_error: send_quiet
+
+      - type: move
+        from: attributes.msg
+        to: body
+        on_error: send_quiet
+
+      - type: add
+        field: attributes.log_type
+        value: nginxplus_error
+
+      - type: add
+        field: attributes.service_name
+        value: nginxplus-lb
+
+      - type: add
+        field: attributes.vhost
+        value: gitlab_staging
+
   hostmetrics:
     collection_interval: 30s
     scrapers:
@@ -228,6 +352,8 @@ otel_service_pipelines:
     receivers:
       - filelog/nginxplus-access
       - filelog/nginxplus-error
+      - filelog/nginxplus-gitlab-staging-access
+      - filelog/nginxplus-gitlab-staging-error
     processors:
       - resource
       - filter/info_and_above

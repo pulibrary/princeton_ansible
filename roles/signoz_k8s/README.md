@@ -33,7 +33,7 @@ All variables are defined in `defaults/main.yml` and can be overridden in your p
 | `signoz_chart_repo_name` | `signoz`                   | Local name for the SigNoz Helm repository.                                     |
 | `signoz_chart_repo_url`  | `https://charts.signoz.io` | URL of the SigNoz Helm repository.                                             |
 | `signoz_chart_ref`       | `signoz/signoz`            | Helm chart reference (`<repo>/<chart>`).                                       |
-| `signoz_chart_version`   | `"0.149.0"`                | Specific chart version to install. If empty, the latest version is used.       |
+| `signoz_chart_version`   | `"0.151.0"`                | Specific chart version to install. If empty, the latest version is used.       |
 | `signoz_storage_class`   | `nfs`                      | Storage class to use for persistent volumes (passed to `global.storageClass`). |
 | `signoz_service_type`    | `NodePort`                 | Kubernetes service type for the SigNoz frontend.                               |
 | `signoz_http_node_port`  | `32080`                    | NodePort number when `signoz_service_type` is `NodePort`.                      |
@@ -150,6 +150,25 @@ SELECT name, total_bytes FROM system.tables
 WHERE database = 'system' AND match(name, '_log_[0-9]+$');
 ```
 
+### Turning off `system.zookeeper_log`
+
+`system.zookeeper_log` records every request ClickHouse sends to ZooKeeper,
+which is most of what the incident above filled. The chart always defines it
+and has no switch for it. `signoz_clickhouse_zookeeper_log_enabled: false`
+adds `config.d/zz-signoz-disable-zookeeper-log.xml`, which removes it.
+
+- Only ClickHouse's request history stops. The replication metadata in
+  ZooKeeper, ZooKeeper's own logs and snapshots, and the small
+  `aggregated_zookeeper_log` and `zookeeper_connection_log` are unaffected.
+- The operator restarts ClickHouse to apply a `config.d` change. Ingestion
+  pauses while ClickHouse loads its tables; inhibit the collector watchdog
+  first.
+- The existing table stays, stops growing, and empties as its 7-day TTL
+  expires. To free it sooner, drop its old daily partitions (see above).
+  Whole-table `DROP` is refused above 50 GB by `max_table_size_to_drop`.
+- Rollback: set it back to `true` and run the role. ClickHouse restarts and
+  writes the table again.
+
 ## ClickHouse replica metadata after a cluster rebuild
 
 ClickHouse keeps its data on the storage node's local disk, but ZooKeeper
@@ -178,6 +197,38 @@ To check by hand:
 SELECT database, table, zookeeper_path FROM system.replicas WHERE is_readonly;
 ```
 
+## Collector restart after ClickHouse restarts
+
+When ClickHouse restarts, the collector keeps its connections to the old
+pod. Inserts time out (`couldn't PrepareBatch for inserting resource
+fingerprints :context deadline exceeded`), the exporter queue fills
+(`sending queue is full`) and logs are dropped, while every pod stays
+`Running`. Production lost ingestion this way on 30 November 2026 after the
+`system.zookeeper_log` change restarted ClickHouse; restarting only the
+collector fixed it.
+
+With `signoz_collector_restart_after_clickhouse` (default `true`) the role:
+
+1. Records the ClickHouse pod's UID and container restart count, and the
+   ClickHouseInstallation's `metadata.generation`, before Helm.
+2. If the generation changed, waits for the CHI `status.status` to be
+   `Completed` (`signoz_clickhouse_reconcile_retries` ×
+   `signoz_clickhouse_reconcile_delay`, 15 minutes by default). Helm
+   `--wait` does not cover ClickHouse, because the operator rebuilds the pod
+   after Helm returns. The readiness check and replica restore then run
+   against the new pod.
+3. After the replica restore, restarts `signoz_collector_deployment` and
+   waits for the rollout if the UID or restart count changed, or if any
+   replica needed restoring.
+
+A run that leaves ClickHouse alone does not restart the collector. In check
+mode nothing is restarted.
+
+If the operator has not yet started applying a changed spec when step 2
+checks, the status still reads `Completed` from before and the role moves
+on. The collector watchdog remains the backstop for that case and for
+ClickHouse restarts that happen outside the role.
+
 ## Collector telemetry and SigNoz alerts
 
 The chart's default collector serves its own metrics only on `localhost:8888`
@@ -202,7 +253,14 @@ appears only on a Prometheus endpoint with type suffixes enabled; the chart
 default disables them.
 
 With `signoz_alert_rules_enabled`, the role manages three PromQL rules through
-the SigNoz API (`/api/v2/rules`), matched by name:
+the SigNoz API, matched by name. Rules use the `v2alpha1` schema, the only one
+SigNoz accepts from v0.150: they are listed from `/api/v3/rules` (one page of
+up to 200; the run stops if there are more), read from `/api/v2/rules/{id}`,
+and written with `POST /api/v2/rules` and `PUT /api/v2/rules/{id}`. Each rule
+has one threshold named after its severity; SigNoz turns that name into the
+alert's `severity` label. Rules re-notify every
+`signoz_alert_renotify_interval` (4h) while firing, and also while without
+data for the rule that alerts on absent data.
 
 | Rule | Query | Fires when |
 | --- | --- | --- |
@@ -218,6 +276,10 @@ average. The enqueue counter exists only after its first failure, so
 Rules use only existing notification channels named in
 `signoz_alert_channels`; the run fails if any is missing. The API key goes in
 `signoz_api_key` (from the vault). Check mode reports drift without writing.
+Rules SigNoz converted from the v1 schema may spell operators and match types
+as legacy codes (`"5"`, `"2"`) and durations as `5m0s`; the comparison
+normalizes these, so a converted rule is only rewritten when a setting really
+differs.
 These alerts depend on SigNoz and ClickHouse being up; the Checkmk checks
 below do not.
 

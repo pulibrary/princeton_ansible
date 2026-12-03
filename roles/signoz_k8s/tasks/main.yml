@@ -22,6 +22,12 @@
     - signoz_namespace_create.rc != 0
     - "'AlreadyExists' not in signoz_namespace_create.stderr"
 
+# Read-only kubectl/findmnt checks set check_mode: false. Without it, check
+# mode skips the command but reports rc 0 with empty output, and the asserts
+# that follow compare against '' instead of the cluster: the existing-PVC
+# check then fails on a correct PVC. After Helm (which check mode skips) the
+# checks see the release as it is now, so check mode of a first install, with
+# nothing deployed yet, fails at the waits.
 - name: SigNoz | Check for nodes whose Ready condition is not true
   ansible.builtin.shell: >
     set -o pipefail &&
@@ -31,6 +37,7 @@
     executable: /bin/bash
   register: signoz_nonready_nodes
   changed_when: false
+  check_mode: false
 
 - name: SigNoz | Assert all cluster nodes have Ready condition true
   ansible.builtin.assert:
@@ -48,6 +55,7 @@
 - name: SigNoz | Assert ClickHouse local storage node exists
   ansible.builtin.command: "microk8s kubectl get node {{ signoz_clickhouse_local_storage_node }}"
   changed_when: false
+  check_mode: false
   when: signoz_clickhouse_local_storage_enabled | default(false) | bool
 
 - name: SigNoz | Check ClickHouse local storage node schedulability
@@ -56,6 +64,7 @@
     -o jsonpath={.spec.unschedulable}
   register: signoz_clickhouse_storage_node_unschedulable
   changed_when: false
+  check_mode: false
   when: signoz_clickhouse_local_storage_enabled | default(false) | bool
 
 - name: SigNoz | Assert ClickHouse local storage node is schedulable
@@ -70,6 +79,7 @@
   delegate_to: "{{ signoz_clickhouse_local_storage_node }}"
   register: signoz_clickhouse_mount_check
   changed_when: false
+  check_mode: false
   when: signoz_clickhouse_local_storage_enabled | default(false) | bool
 
 - name: SigNoz | Ensure ClickHouse local PV directory exists on storage node
@@ -119,6 +129,7 @@
     -o jsonpath={.spec.storageClassName},{.spec.resources.requests.storage},{.spec.volumeName}
   register: signoz_existing_clickhouse_pvc
   changed_when: false
+  check_mode: false
   failed_when: false
   when: signoz_clickhouse_local_storage_enabled | default(false) | bool
 
@@ -156,7 +167,12 @@
     -o jsonpath={.spec.storageClassName},{.spec.resources.requests.storage},{.spec.volumeName}
   register: signoz_clickhouse_pvc_prehelm_spec
   changed_when: false
-  when: signoz_clickhouse_local_storage_enabled | default(false) | bool
+  check_mode: false
+  # In check mode the apply above did not run, so a PVC that did not exist
+  # before is still absent; there is nothing to verify yet.
+  when:
+    - signoz_clickhouse_local_storage_enabled | default(false) | bool
+    - not ansible_check_mode or signoz_existing_clickhouse_pvc.rc == 0
 
 - name: SigNoz | Assert ClickHouse local PVC spec before Helm
   ansible.builtin.assert:
@@ -166,7 +182,9 @@
       ClickHouse PVC is not prepared correctly before Helm.
       Found '{{ signoz_clickhouse_pvc_prehelm_spec.stdout }}',
       expected '{{ signoz_clickhouse_expected_pvc_spec }}'.
-  when: signoz_clickhouse_local_storage_enabled | default(false) | bool
+  when:
+    - signoz_clickhouse_local_storage_enabled | default(false) | bool
+    - not ansible_check_mode or signoz_existing_clickhouse_pvc.rc == 0
 
 # Runs before Helm so a ClickHouse restart during the upgrade finds tables
 # that already match the new retention configuration.
@@ -176,6 +194,25 @@
 
 - name: Write SigNoz Helm values
   ansible.builtin.include_tasks: values.yml
+
+# Recorded before Helm so the role can tell afterwards whether ClickHouse
+# was restarted (a new pod UID or a higher container restart count) and
+# whether the ClickHouseInstallation spec changed. Empty when absent.
+- name: SigNoz | Record ClickHouse pod identity before Helm
+  ansible.builtin.command:
+    argv: "{{ signoz_clickhouse_identity_argv }}"
+  register: signoz_clickhouse_identity_before
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: SigNoz | Record ClickHouseInstallation generation before Helm
+  ansible.builtin.command:
+    argv: "{{ signoz_chi_generation_argv }}"
+  register: signoz_chi_generation_before
+  changed_when: false
+  failed_when: false
+  check_mode: false
 
 - name: Add SigNoz Helm repo
   ansible.builtin.command: "microk8s helm3 repo add {{ signoz_chart_repo_name }} {{ signoz_chart_repo_url }}"
@@ -242,6 +279,7 @@
   ansible.builtin.command: "microk8s kubectl -n {{ signoz_namespace }} get chi {{ signoz_clickhouse_chi_name }}"
   register: signoz_chi_lookup
   changed_when: false
+  check_mode: false
   retries: 30
   delay: 10
   until: signoz_chi_lookup.rc == 0
@@ -254,6 +292,7 @@
     -o jsonpath={.spec.storageClassName},{.spec.resources.requests.storage},{.spec.volumeName}
   register: signoz_clickhouse_pvc_posthelm_spec
   changed_when: false
+  check_mode: false
   when: signoz_clickhouse_local_storage_enabled | default(false) | bool
 
 - name: SigNoz | Assert ClickHouse PVC is using exact local PV after Helm
@@ -273,6 +312,7 @@
     -o jsonpath={.spec.nodeName}
   register: signoz_clickhouse_pod_node
   changed_when: false
+  check_mode: false
   retries: 60
   delay: 10
   until: signoz_clickhouse_pod_node.stdout == signoz_clickhouse_local_storage_node
@@ -285,10 +325,44 @@
     -o jsonpath={.status.phase},{.spec.volumeName}
   register: signoz_clickhouse_pvc_bound
   changed_when: false
+  check_mode: false
   retries: 60
   delay: 10
   until: signoz_clickhouse_pvc_bound.stdout == "Bound," ~ signoz_clickhouse_local_pv_name
   when: signoz_clickhouse_local_storage_enabled | default(false) | bool
+
+# Helm --wait does not cover ClickHouse: the operator rebuilds its pod after
+# Helm returns. When the spec changed, wait for the operator to finish so
+# the readiness check, replica restore and restart check below see the new
+# pod rather than the old one.
+- name: SigNoz | Read ClickHouseInstallation generation after Helm
+  ansible.builtin.command:
+    argv: "{{ signoz_chi_generation_argv }}"
+  register: signoz_chi_generation_after
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: SigNoz | Wait for the operator to apply the ClickHouseInstallation
+  ansible.builtin.command:
+    argv:
+      - "{{ signoz_microk8s_bin }}"
+      - kubectl
+      - --request-timeout=10s
+      - -n
+      - "{{ signoz_namespace }}"
+      - get
+      - chi
+      - "{{ signoz_clickhouse_chi_name }}"
+      - -o
+      - jsonpath={.status.status}
+  register: signoz_chi_reconcile
+  changed_when: false
+  check_mode: false
+  retries: "{{ signoz_clickhouse_reconcile_retries }}"
+  delay: "{{ signoz_clickhouse_reconcile_delay }}"
+  until: signoz_chi_reconcile.stdout == "Completed"
+  when: signoz_chi_generation_after.stdout != signoz_chi_generation_before.stdout
 
 - name: SigNoz | Check ClickHouse pod readiness
   ansible.builtin.command:
@@ -305,6 +379,7 @@
       - 'jsonpath={.status.conditions[?(@.type=="Ready")].status}'
   register: signoz_clickhouse_pod_ready
   changed_when: false
+  check_mode: false
   retries: 60
   delay: 10
   until: signoz_clickhouse_pod_ready.stdout == "True"
@@ -315,10 +390,58 @@
   ansible.builtin.include_tasks: replica_restore.yml
   when: signoz_clickhouse_replica_restore_enabled | bool
 
+# After ClickHouse restarts, the collector keeps its connections to the old
+# pod: inserts time out ("couldn't PrepareBatch ... context deadline
+# exceeded"), its queue fills and logs are dropped while the pod stays
+# Running. Restarting only the collector restores ingestion.
+- name: SigNoz | Read ClickHouse pod identity after Helm
+  ansible.builtin.command:
+    argv: "{{ signoz_clickhouse_identity_argv }}"
+  register: signoz_clickhouse_identity_after
+  changed_when: false
+  check_mode: false
+  when: signoz_collector_restart_after_clickhouse | bool
+
+- name: SigNoz | Restart the collector after ClickHouse restarted
+  ansible.builtin.command:
+    argv:
+      - "{{ signoz_microk8s_bin }}"
+      - kubectl
+      - -n
+      - "{{ signoz_namespace }}"
+      - rollout
+      - restart
+      - "deployment/{{ signoz_collector_deployment }}"
+  changed_when: true
+  when:
+    - signoz_collector_restart_after_clickhouse | bool
+    - >-
+      signoz_clickhouse_identity_after.stdout != signoz_clickhouse_identity_before.stdout
+      or (signoz_replica_missing.stdout_lines | default([]) | length > 0)
+
+- name: SigNoz | Wait for the collector rollout
+  ansible.builtin.command:
+    argv:
+      - "{{ signoz_microk8s_bin }}"
+      - kubectl
+      - -n
+      - "{{ signoz_namespace }}"
+      - rollout
+      - status
+      - "deployment/{{ signoz_collector_deployment }}"
+      - "--timeout={{ signoz_collector_rollout_timeout }}"
+  changed_when: false
+  when:
+    - signoz_collector_restart_after_clickhouse | bool
+    - >-
+      signoz_clickhouse_identity_after.stdout != signoz_clickhouse_identity_before.stdout
+      or (signoz_replica_missing.stdout_lines | default([]) | length > 0)
+
 - name: Wait for SigNoz service
   ansible.builtin.command: "microk8s kubectl -n {{ signoz_namespace }} get svc {{ signoz_release_name }}"
   register: signoz_service_lookup
   changed_when: false
+  check_mode: false
   retries: 30
   delay: 10
   until: signoz_service_lookup.rc == 0
@@ -341,6 +464,7 @@
 - name: Check SigNoz pods and PVCs
   ansible.builtin.command: "microk8s kubectl -n {{ signoz_namespace }} get pods,pvc -o wide"
   changed_when: false
+  check_mode: false
   register: signoz_pods
 
 - name: Show SigNoz pods and PVCs

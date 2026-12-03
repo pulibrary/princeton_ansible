@@ -6,6 +6,8 @@
 
   vars:
     project_dir: "/tmp/{{ repo_name }}"
+    nomad_addr: "https://nomad.lib.princeton.edu"
+    nomad_version: "2.0.5"
 
   pre_tasks:
     - name: Validate deployment parameters
@@ -31,6 +33,7 @@
           - "Capistrano environment: {{ runtime_env }}"
           - "Deployment server environment: {{ towerdeploy_env | default('staging') }}"
           - "Deployment server: {{ inventory_hostname }}"
+          - "Success Tag: {{ success_tag | default('UNSET') }}"
 
     - name: Tell GitHub you are planning to deploy
       ansible.builtin.uri:
@@ -80,8 +83,15 @@
         version: "{{ branch_name | default('main') }}"
         clone: true
         update: true
+        force: true
       become: true
       become_user: deploy
+      register: repo_checkout
+
+    - name: Check for Nomad job file
+      ansible.builtin.stat:
+        path: "{{ project_dir }}/config/deploy/{{ runtime_env }}.hcl"
+      register: nomad_job_file
 
     - name: Run Capistrano deploy
       ansible.builtin.command:
@@ -92,6 +102,93 @@
       become: true
       become_user: deploy
       changed_when: true
+      when: not nomad_job_file.stat.exists
+
+    - name: Deploy with Nomad
+      when: nomad_job_file.stat.exists
+      block:
+        - name: Find Nomad job files
+          ansible.builtin.find:
+            paths: "{{ project_dir }}/config/deploy"
+            patterns:
+              - "{{ runtime_env }}.hcl"
+              - "{{ runtime_env }}-periodic.hcl"
+          register: nomad_job_files
+
+        - name: Read Nomad job files
+          ansible.builtin.slurp:
+            src: "{{ item.path }}"
+          loop: "{{ nomad_job_files.files | sort(attribute='path', reverse=true) }}"
+          loop_control:
+            label: "{{ item.path | basename }}"
+          register: nomad_job_hcl
+
+        - name: Download Nomad CLI
+          ansible.builtin.get_url:
+            url: "https://releases.hashicorp.com/nomad/{{ nomad_version }}/nomad_{{ nomad_version }}_linux_amd64.zip"
+            checksum: "sha256:https://releases.hashicorp.com/nomad/{{ nomad_version }}/nomad_{{ nomad_version }}_SHA256SUMS"
+            dest: /tmp/nomad.zip
+            mode: "0644"
+          delegate_to: localhost
+          become: false
+
+        - name: Extract Nomad CLI
+          ansible.builtin.shell:
+            cmd: python3 -m zipfile -e nomad.zip . && chmod +x nomad
+            chdir: /tmp
+            creates: /tmp/nomad
+          delegate_to: localhost
+          become: false
+
+        - name: Run Nomad deploy
+          ansible.builtin.command:
+            cmd: "/tmp/nomad job run -var branch_or_sha={{ repo_checkout.after[:7] }} -"
+            stdin: "{{ item.content | b64decode }}"
+          environment:
+            NOMAD_ADDR: "{{ nomad_addr }}"
+          loop: "{{ nomad_job_hcl.results }}"
+          loop_control:
+            label: "{{ item.source | basename }}"
+          delegate_to: localhost
+          become: false
+          changed_when: true
+
+    - name: Create a tag
+      when: success_tag is defined
+      block:
+        - name: Try updating tag
+          ansible.builtin.uri:
+            url: "https://api.github.com/repos/pulibrary/{{ repo_name }}/git/refs/tags/{{ success_tag }}"
+            method: PATCH
+            body:
+              sha: "{{ repo_checkout.after }}"
+              force: true
+            body_format: json
+            headers:
+              Authorization: "Bearer {{ vault_tower_github_token }}"
+              Accept: "application/vnd.github+json"
+            follow_redirects: safe
+            status_code:
+              - 200
+              - 422 # tag doesn't exist yet
+          register: tag_update
+
+        - name: Create tag if it doesn't exist
+          ansible.builtin.uri:
+            url: "https://api.github.com/repos/pulibrary/{{ repo_name }}/git/refs"
+            method: POST
+            body:
+              ref: "refs/tags/{{ success_tag }}"
+              sha: "{{ repo_checkout.after }}"
+            body_format: json
+            headers:
+              Authorization: "Bearer {{ vault_tower_github_token }}"
+              Accept: "application/vnd.github+json"
+            follow_redirects: safe
+            status_code:
+              - 201
+          when:
+            - tag_update.status == 422
 
   post_tasks:
     - name: Let folks on Slack know you deployed
