@@ -222,7 +222,7 @@
 # assuming, find out which login works, so a rerun against a live database sets
 # the password again instead of failing.
 - name: Fleet MySQL | Check whether root accepts the password we have
-  community.mysql.mysql_info:
+  ansible.mysql.mysql_info:
     login_unix_socket: "{{ mysql_socket }}"
     login_user: root
     login_password: "{{ mysql_root_password }}"
@@ -236,7 +236,7 @@
     - mysql_server
 
 - name: Fleet MySQL | Check whether root can log in without a password
-  community.mysql.mysql_info:
+  ansible.mysql.mysql_info:
     login_unix_socket: "{{ mysql_socket }}"
     login_user: root
     login_password: ""
@@ -283,7 +283,7 @@
     - mysql_server
 
 - name: Fleet MySQL | Set the root password
-  community.mysql.mysql_user:
+  ansible.mysql.mysql_user:
     login_unix_socket: "{{ mysql_socket }}"
     login_user: root
     login_host: localhost
@@ -366,7 +366,7 @@
 # kept to the loopback addresses and applications get their own accounts
 # through mysql_users.
 - name: Fleet MySQL | create local root accounts
-  community.mysql.mysql_user:
+  ansible.mysql.mysql_user:
     host: "{{ item }}"
     name: root
     plugin: "{{ mysql_authentication_plugin }}"
@@ -386,7 +386,7 @@
 # MariaDB role there is nothing to remove. They are still checked for, because
 # an upgraded or hand-built server can have them.
 - name: Fleet MySQL | remove Anonymous users in the database
-  community.mysql.mysql_user:
+  ansible.mysql.mysql_user:
     name: ''
     host: "{{ item }}"
     state: absent
@@ -404,7 +404,7 @@
     - mysql_server
 
 - name: Fleet MySQL | Remove the test database
-  community.mysql.mysql_db:
+  ansible.mysql.mysql_db:
     name: test
     state: absent
     login_host: "{{ mysql_host }}"
@@ -419,7 +419,7 @@
     - restart mysql server
 
 - name: Fleet MySQL | create databases on server
-  community.mysql.mysql_db:
+  ansible.mysql.mysql_db:
     name: "{{ item.name }}"
     state: "{{ item.state | default('present') }}"
     target: "{{ item.target | default(omit) }}"
@@ -439,7 +439,7 @@
   no_log: true
 
 - name: Fleet MySQL | create databases as a client connection
-  community.mysql.mysql_db:
+  ansible.mysql.mysql_db:
     name: "{{ item.name }}"
     state: "{{ item.state | default('present') }}"
     target: "{{ item.target | default(omit) }}"
@@ -460,7 +460,7 @@
   no_log: true
 
 - name: Fleet MySQL | create users on server
-  community.mysql.mysql_user:
+  ansible.mysql.mysql_user:
     name: "{{ item.name }}"
     state: present
     # plugin_auth_string rather than password: see mysql_authentication_plugin.
@@ -485,7 +485,7 @@
   no_log: true
 
 - name: Fleet MySQL | create users as a client connection
-  community.mysql.mysql_user:
+  ansible.mysql.mysql_user:
     name: "{{ item.name }}"
     state: present
     plugin: "{{ item.plugin | default(mysql_authentication_plugin) }}"
