@@ -199,6 +199,16 @@ otel_receivers:
       network: {}
 
 otel_processors:
+  # Each OBI body-size histogram becomes a family of route-labelled series
+  # in SigNoz. Filter the four OTLP instruments before bucket expansion.
+  filter/beyla_body_size:
+    error_mode: ignore
+    metric_conditions:
+      - >-
+        scope.name == "go.opentelemetry.io/obi" and
+        IsMatch(metric.name,
+        "^http[.](client|server)[.](request|response)[.]body[.]size$")
+
   filter/info_and_above:
     error_mode: ignore
     log_conditions:
@@ -256,6 +266,7 @@ otel_service_pipelines:
       - hostmetrics
     processors:
       - resource
+      - filter/beyla_body_size
       - batch
     exporters:
       - loadbalancing

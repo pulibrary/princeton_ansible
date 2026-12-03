@@ -55,3 +55,35 @@
         that:
           - "otel_version in otel_version_check.stdout"
         fail_msg: "Version check failed. Expected '{{ otel_version }}' in stdout, but got: {{ otel_version_check.stdout }}"
+
+- name: Verify production load balancer telemetry configuration
+  hosts: all
+  gather_facts: false
+  vars_files:
+    - ../../defaults/main.yml
+    - ../../../../group_vars/nginxplus/production.yml
+  tasks:
+    - name: Render the production configuration on the test instance
+      ansible.builtin.template:
+        src: "{{ playbook_dir | dirname | dirname }}/templates/config.yaml.j2"
+        dest: /tmp/nginxplus-collector-test.yaml
+        mode: "0600"
+
+    - name: Validate the configuration with the installed collector
+      ansible.builtin.command:
+        argv:
+          - "{{ otel_binary_path }}"
+          - validate
+          - --config=/tmp/nginxplus-collector-test.yaml
+      changed_when: false
+
+    - name: Verify the body-size filter runs before batching on metrics alone
+      vars:
+        filter_name: filter/beyla_body_size
+        processors: "{{ otel_service_pipelines.metrics.processors }}"
+      ansible.builtin.assert:
+        that:
+          - filter_name in processors
+          - processors.index(filter_name) < processors.index('batch')
+          - filter_name not in otel_service_pipelines.logs.processors
+          - filter_name not in otel_service_pipelines.traces.processors

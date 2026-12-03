@@ -638,17 +638,16 @@ One member should report `Mode: leader` and two `Mode: follower`.
 
 ## Storage
 
-The production PV and PVC declare `450Gi` (there is no 750 GiB value in this
-repository). The XFS filesystem behind it on k8s-prod4 is 950 GiB. The value is
-deliberately left as it is:
+For disk pressure, see the [production disk-growth runbook](disk-growth.md).
+It includes read-only attribution queries, the December 2026 capacity
+measurements, the collector canary and the expansion and rollback decisions.
 
-- a local PV's capacity is a scheduling label; Kubernetes neither enforces it
-  nor resizes the filesystem, so ClickHouse can already use all 950 GiB;
-- the StorageClass has `allowVolumeExpansion: false`, so a larger PVC request
-  would be rejected, and the role's PVC checks expect the value unchanged.
-
-Growing the filesystem is a host operation (LVM/XFS) and is not done here. The
-Checkmk disk check measures the real filesystem.
+The production PV and PVC declare `450Gi`. The local PV capacity is a
+scheduling label. ClickHouse uses the mounted XFS filesystem on k8s-prod4,
+which measured 1,099.8 GiB after the December 3, 2026 expansion.
+The StorageClass has `allowVolumeExpansion: false`, and the role checks the
+declared PVC size. Operators grow the backing disk, partition and filesystem
+on the host. Checkmk measures the mounted filesystem.
 
 ## Rollout
 
