@@ -32,7 +32,10 @@ rails_app_dependencies:
   - pkg-config
   - memcached
   - libidn-dev
+  - redis-tools
 sidekiq_worker_threads: 3
+central_redis_host: 'lib-redis-prod1.princeton.edu'
+central_redis_db: '5'
 postgresql_is_local: false
 dpul_db_name: 'dpul_production'
 dpul_db_user: 'dpul'
@@ -83,9 +86,9 @@ rails_app_vars:
   - name: POMEGRANATE_COLLECTIONS_URL
     value: 'https://figgy.princeton.edu/iiif/collections'
   - name: POMEGRANATE_REDIS_URL
-    value: 'dpul-prod1.princeton.edu'
+    value: '{{central_redis_host}}'
   - name: POMEGRANATE_REDIS_DB
-    value: '2'
+    value: '{{central_redis_db}}'
   - name: POMEGRANATE_MANIFEST_AUTH_TOKEN
     value: '{{ vault_dpul_production_manifest_token }}'
   - name: BUNDLE_GEMS__CONTRIBSYS__COM
@@ -140,18 +143,7 @@ datadog_checks:
           - 'http_service:dpul'
           - 'http_service_type:health'
           - 'http_service_check:mount'
-redis_bind_interface: '0.0.0.0'
-redis__server_default_configuration:
-  syslog-enabled: "{{ redis__server_syslog | bool }}"
-  syslog-ident: "{{ redis__server_syslog_ident }}"
-  syslog-facility: "{{ redis__server_syslog_facility }}"
-  loglevel: "{{ redis__server_loglevel }}"
-  bind: "{{ redis__server_bind }}"
-  port: "{{ redis__server_port }}"
-  save: "{{ redis__server_save }}"
-  maxmemory: "{{ redis__server_maxmemory }}"
-  maxmemory-policy: "{{ redis__server_maxmemory_policy }}"
-  maxmemory-samples: "{{ redis__server_maxmemory_samples }}"
+
 # beyla config
 beyla_enabled: true
 beyla_service_name: dpul

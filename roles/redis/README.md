@@ -42,11 +42,41 @@ with, e.g., `ag central_redis.*: group_vars`
 - orangelight
 - pulfalight
 - bibdata
+- dpul
 - libwww
     - currently configured using a "prefix" strategy. This may mean it's using
         database 0. Some relevant info:
         - https://docs.spring.io/spring-data/redis/docs/1.8.0.RELEASE/api/org/springframework/data/redis/cache/RedisCachePrefix.html
         - https://stackoverflow.com/questions/16819514/stats-of-elements-with-a-prefix-in-redis
+        - I ran dbsize on index 0 and it does have a size, so that one is in use. all the keys start with `library-prod:` e.g. "library-prod:cache_token:_last_flush"
+
+##### db numbers in use per redis instance
+
+*Note*: Make sure to confirm these before adding a new instance. This is the kind of documentation that goes out of date easily, but it's helpful to chart it out when you're choosing a new number.
+
+| lib-redis-prod1 | db number |
+|-------------------|--|
+| libwww | 0 |
+| pulfalight prod | 3 |
+| pulfalight qa | 4 |
+| dpul | 5 |
+| bibdata | 6 |
+| orangelight prod | 7 |
+| orangelight qa | 8 |
+
+
+| lib-redis-qa1 | db number |
+-------------------|--|
+| bibdata | 6 |
+
+| lib-redis-staging1 | db number |
+-------------------|--|
+| pulfalight | 4 |
+| dpul | 5 |
+| bibdata | 6 |
+| orangelight staging | 7 |
+| orangelight dedupe | 9 |
+
 
 
 Requirements
