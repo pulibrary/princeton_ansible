@@ -115,8 +115,29 @@ otelCollector:
     exporters:
       clickhousetraces:
         timeout: "{{ signoz_clickhousetraces_timeout }}"
-{% if signoz_otel_internal_metrics_enabled | bool %}
+{% if signoz_otel_memory_limiter_enabled | bool %}
+    processors:
+      memory_limiter:
+        check_interval: {{ signoz_otel_memory_limiter_check_interval }}
+        limit_mib: {{ signoz_otel_memory_limiter_limit_mib | int }}
+        spike_limit_mib: {{ signoz_otel_memory_limiter_spike_limit_mib | int }}
+{% endif %}
+{% if signoz_otel_memory_limiter_enabled | bool or signoz_otel_internal_metrics_enabled | bool %}
     service:
+{% endif %}
+{% if signoz_otel_memory_limiter_enabled | bool %}
+      # memory_limiter must be the first processor in each pipeline.
+      pipelines:
+{% for pipeline, processors in signoz_otel_pipeline_processors.items() %}
+        {{ pipeline }}:
+          processors:
+            - memory_limiter
+{% for processor in processors %}
+            - {{ processor }}
+{% endfor %}
+{% endfor %}
+{% endif %}
+{% if signoz_otel_internal_metrics_enabled | bool %}
       telemetry:
         metrics:
           level: normal

@@ -226,6 +226,16 @@
           # No queue or timeout tuning for the logs exporter.
           - "'clickhouselogsexporter' not in values.otelCollector.config.exporters"
           - values.otelCollector.config.exporters.clickhousetraces.timeout == '10s'
+          - values.otelCollector.config.processors.memory_limiter.limit_mib == 12288
+          - values.otelCollector.config.processors.memory_limiter.spike_limit_mib == 3072
+          - values.otelCollector.config.processors.memory_limiter.check_interval == '1s'
+          # memory_limiter first; the chart's processors follow in order.
+          - values.otelCollector.config.service.pipelines.logs.processors == ['memory_limiter', 'signozlogsnormalizer', 'filter/drop_stale', 'batch']
+          - values.otelCollector.config.service.pipelines.metrics.processors == ['memory_limiter', 'filter/drop_stale', 'batch']
+          - values.otelCollector.config.service.pipelines.traces.processors[0] == 'memory_limiter'
+          - values.otelCollector.config.service.pipelines.traces.processors[1:] == ['signozspanmetrics/delta', 'signozspanmapper', 'signozllmpricing', 'filter/drop_stale', 'batch']
+          # The meter pipeline is internal to the chart; leave it alone.
+          - "'metrics/meter' not in values.otelCollector.config.service.pipelines"
           - values.clickhouse.zookeeper.replicaCount == 3
           - values.clickhouse.zookeeper.podAntiAffinityPreset == 'hard'
           - values.clickhouse.zookeeper.pdb.create
@@ -245,6 +255,7 @@
           crash_log: 30
           aggregated_zookeeper_log: 3
         signoz_otel_internal_metrics_enabled: false
+        signoz_otel_memory_limiter_enabled: false
 
     - name: Read Helm values rendered with overrides
       ansible.builtin.slurp:
