@@ -5,11 +5,17 @@
 mysql_name: mariadb  # please be sure that this will install mariadb
 
 mysql_packages:
-  - mariadb-server-10.6
+  - mariadb-server
+  # Since 11.x the mysql, mysqldump, ... names live in these compat packages,
+  # which are only recommends, and our client install skips recommends.
+  - mariadb-client-compat
+  - mariadb-server-compat
   - python3-mysqldb
 
+# MariaDB's server packages remove Oracle's mysql-client, so a database server
+# takes mariadb-client instead; otherwise each run would swap one for the other.
 mysql_client_packages:
-  - mysql-client
+  - "{{ 'mariadb-client' if mysql_server | default(false) | bool else 'mysql-client' }}"
   - python3-dev
   - default-libmysqlclient-dev
 
@@ -45,6 +51,17 @@ mysql_configuration_options:
   - section: mysqld
     option: long_query_time
     value: "{{ mysql_long_query_time }}"
+  # This file sorts after the package's 50-server.cnf, so these override the
+  # 11.8 uca1400 defaults set there.
+  - section: mysqld
+    option: character-set-server
+    value: "{{ mysql_character_set_server }}"
+  - section: mysqld
+    option: collation-server
+    value: "{{ mysql_collation_server }}"
+  - section: mysqld
+    option: character_set_collations
+    value: "{{ mysql_character_set_collations }}"
 
 mysql_configuration_destination: /etc/mysql/mariadb.conf.d
 
