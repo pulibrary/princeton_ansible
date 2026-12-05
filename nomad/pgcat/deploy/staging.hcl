@@ -63,13 +63,15 @@ job "pgcat-staging" {
     }
 
     network {
-      # Dynamic host ports: no conflicts on shared clients. The load balancer
-      # resolves the current address and port from Consul SRV records.
+      # Static host ports, the same inside the container. distinct_hosts
+      # already limits a node to one allocation; Nomad only places one where
+      # both ports are free. The load balancer still resolves addresses from
+      # Consul SRV records.
       port "pg" {
-        to = 6432
+        static = 6432
       }
       port "metrics" {
-        to = 9930
+        static = 9930
       }
 
       dns {
