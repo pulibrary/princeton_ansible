@@ -253,8 +253,8 @@
 
     - name: Default the target node and storage to the old VM's
       ansible.builtin.set_fact:
-        proxmox_target_node: "{{ proxmox_target_node | default(old_vm.node, true) }}"
-        proxmox_target_storage: >-
+        replace_target_node: "{{ proxmox_target_node | default(old_vm.node, true) }}"
+        replace_target_storage: >-
           {{ proxmox_target_storage | default(replace_disks.old[0].storage, true) }}
 
     - name: Look up the target storage
@@ -264,10 +264,10 @@
     - name: Verify the target storage exists
       ansible.builtin.assert:
         that:
-          - proxmox_target_storage in
+          - replace_target_storage in
             (proxmox_storage_lookup.proxmox_storages | map(attribute='storage'))
         fail_msg: >-
-          Storage '{{ proxmox_target_storage }}' was not found. Set
+          Storage '{{ replace_target_storage }}' was not found. Set
           proxmox_target_storage to one of
           {{ proxmox_storage_lookup.proxmox_storages | map(attribute='storage') | join(', ') }}.
 
@@ -276,7 +276,7 @@
         proxmox_disk_format: >-
           {{ 'raw'
              if (proxmox_storage_lookup.proxmox_storages
-                 | selectattr('storage', 'equalto', proxmox_target_storage)
+                 | selectattr('storage', 'equalto', replace_target_storage)
                  | map(attribute='type') | first) in proxmox_raw_only_storage_types
              else proxmox_clone_format }}
 
@@ -326,16 +326,16 @@
         msg:
           old_vmid: "{{ old_vm.vmid }}"
           new_vmid: "{{ new_vm_vmid | int }}"
-          node: "{{ proxmox_target_node }}"
-          storage: "{{ proxmox_target_storage }} ({{ proxmox_disk_format }})"
+          node: "{{ replace_target_node }}"
+          storage: "{{ replace_target_storage }} ({{ proxmox_disk_format }})"
           disks: "{{ replace_disk_plan }}"
 
     - name: Print out warning
       ansible.builtin.debug:
         msg:
           - Ansible will now shut down the current {{ replacement_vm }} VM (VMID {{ old_vm.vmid }}) and rename it {{ old_vm_renamed }}.
-          - Then clone {{ template_vm.name }} into VMID {{ new_vm_vmid }} on {{ proxmox_target_node }}.
-          - The new VM will have {{ replace_disk_plan | length }} disk(s) on {{ proxmox_target_storage }}.
+          - Then clone {{ template_vm.name }} into VMID {{ new_vm_vmid }} on {{ replace_target_node }}.
+          - The new VM will have {{ replace_disk_plan | length }} disk(s) on {{ replace_target_storage }}.
           - The old VM will be {{ 'deleted' if proxmox_old_vm_disposition == 'delete' else 'kept, stopped, for forensics' }}.
 
     - name: Shut down the old VM
@@ -366,10 +366,10 @@
         name: "{{ replacement_vm }}"
         node: "{{ template_vm.node }}"
         target: >-
-          {{ proxmox_target_node
-             if proxmox_target_node != template_vm.node
+          {{ replace_target_node
+             if replace_target_node != template_vm.node
              else omit }}
-        storage: "{{ proxmox_target_storage }}"
+        storage: "{{ replace_target_storage }}"
         full: true
         format: "{{ proxmox_disk_format }}"
         timeout: "{{ proxmox_clone_timeout }}"
@@ -430,7 +430,7 @@
       community.proxmox.proxmox_disk:
         vmid: "{{ new_vm_vmid | int }}"
         disk: "{{ item.disk }}"
-        storage: "{{ proxmox_target_storage }}"
+        storage: "{{ replace_target_storage }}"
         size: "{{ item.size_gb }}"
         format: "{{ proxmox_disk_format }}"
         state: present
@@ -549,7 +549,7 @@
           - IP: {{ new_vm_ip_addresses | join(', ') | default('Not yet assigned', true) }}
           - CPUs: {{ (new_vm.config.cores | default(1) | int) * (new_vm.config.sockets | default(1) | int) }}
           - Memory: {{ (new_vm.config.memory | int / 1024) }}GB
-          - Disks: {{ replace_disk_plan | length }} on {{ proxmox_target_storage }}
+          - Disks: {{ replace_disk_plan | length }} on {{ replace_target_storage }}
           {% for disk in replace_disk_plan %}
           - Disk {{ disk.disk }}: {{ disk.size_gb }}GB{{ '' if disk.from_template else ' (new, empty)' }}
           {% endfor %}
