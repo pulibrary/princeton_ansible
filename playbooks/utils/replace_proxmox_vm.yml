@@ -1,0 +1,564 @@
+---
+#  This playbook replaces a Proxmox VM with a fresh clone of a template. It is
+#  the Proxmox counterpart of replace_vm_host.yml. This is the only warning you
+#  will get. Running this playbook has destructive consequences!
+#  This playbook should only be run from ansible tower. No need for detailed
+#  instructions or examples here, because you should not run it here.
+#
+#  Required: replacement_vm, proxmox_template_vmid, and
+#  proxmox_old_vm_disposition (delete, or keep for forensics).
+#
+#  The old VM is shut down, set not to start on boot and renamed
+#  <name>-<timestamp>. The replacement is cloned from the template with the
+#  old VM's name, CPU, memory and cloud-init network settings, onto the old VM's node and storage, and with a VMID from
+#  the old VM's group range. Template disks are grown to the old VM's sizes and
+#  any extra disks the old VM had are added empty. Once the replacement's guest
+#  agent answers, the old VM is deleted or left stopped.
+- name: Replace the {{ replacement_vm }} VM on Proxmox
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    slack_alerts_channel: "#infrastructure"
+
+    # Required deployment variables. Supply these with -e or the Tower survey.
+    # replacement_vm: sandbox-example1
+    # proxmox_template_vmid: 9002
+    # proxmox_old_vm_disposition: delete
+
+    # The same ranges as create_proxmox_vm.yml; keep the two in step. The
+    # replacement takes the first free VMID in the range holding the old VM's
+    # VMID, or in proxmox_vm_group's range when the old VMID is in none.
+    proxmox_vmid_ranges:
+      OPS: 1000
+      Shared: 2000
+      Windows: 3000
+      CDH: 4000
+      DACS: 5000
+      DLS: 6000
+      RDSS: 7000
+      Sandboxes: 8000
+      Templates: 9000
+    proxmox_vmid_range_size: 1000
+
+    # Used to build the FQDN cleared from the Tower known_hosts files.
+    proxmox_dns_domain: lib.princeton.edu
+
+    # proxmox_target_node defaults to the old VM's node and
+    # proxmox_target_storage to the storage holding the old VM's first disk.
+    proxmox_clone_format: qcow2
+    proxmox_raw_only_storage_types:
+      - lvm
+      - lvmthin
+      - zfspool
+      - rbd
+      - iscsi
+      - iscsidirect
+    proxmox_clone_timeout: 1800
+
+    # Used when the old VM's config does not say.
+    proxmox_vm_agent: enabled=1,fstrim_cloned_disks=1
+    proxmox_vm_ciuser: pulsys
+    proxmox_vm_ipconfig0: ip=dhcp
+    proxmox_vm_sshkeys: "{{ lookup('env', 'PROXMOX_VM_SSH_KEYS') }}"
+
+    # Tag added to an old VM that is kept, so it is easy to find later.
+    proxmox_replaced_tag: replaced
+
+    # How long to wait for the replacement's guest agent to report an address.
+    proxmox_agent_retries: 30
+    proxmox_agent_delay: 10
+
+    proxmox_disk_buses: "^(scsi|virtio|sata|ide)[0-9]+$"
+
+  vars_files:
+    - ../../group_vars/all/vault.yml
+
+  module_defaults:
+    group/community.proxmox.proxmox:
+      api_host: "{{ proxmox_api_host }}"
+      api_user: "{{ proxmox_api_user }}"
+      api_token_id: "{{ proxmox_api_token_id }}"
+      api_token_secret: "{{ proxmox_api_token_secret }}"
+      validate_certs: "{{ proxmox_validate_certs }}"
+      api_timeout: 30
+
+  tasks:
+    # Everything up to the "Print out warning" task only reads; nothing is
+    # changed until all of the checks have passed.
+    - name: Validate required input and API credentials
+      ansible.builtin.assert:
+        that:
+          - replacement_vm | default('') | length > 0
+          - proxmox_template_vmid | default('') | string | length > 0
+          - proxmox_old_vm_disposition | default('') in ['delete', 'keep']
+          - proxmox_api_host | default('') | length > 0
+          - proxmox_api_user | default('') | length > 0
+          - proxmox_api_token_id | default('') | length > 0
+          - proxmox_api_token_secret | default('') | length > 0
+        fail_msg: >-
+          Set replacement_vm, proxmox_template_vmid, and
+          proxmox_old_vm_disposition (delete or keep). proxmox_api_host,
+          proxmox_api_user, proxmox_api_token_id, and proxmox_api_token_secret
+          come from the Tower credential for this environment;
+          proxmox_tower_api_user.yml creates the token.
+
+    - name: Gather info on VM to replace
+      community.proxmox.proxmox_vm_info:
+        name: "{{ replacement_vm }}"
+        type: qemu
+        config: current
+        network: true
+      register: old_vm_lookup
+      # A guest agent that is installed but broken fails the lookup; the
+      # address is only used for the summary and known_hosts, so look again
+      # without it.
+      failed_when: false
+
+    - name: Gather info on VM to replace without the guest agent
+      community.proxmox.proxmox_vm_info:
+        name: "{{ replacement_vm }}"
+        type: qemu
+        config: current
+      register: old_vm_lookup_plain
+      when: old_vm_lookup.proxmox_vms is not defined
+
+    - name: Use the lookup without the guest agent
+      ansible.builtin.set_fact:
+        old_vm_lookup: "{{ old_vm_lookup_plain }}"
+      when: old_vm_lookup.proxmox_vms is not defined
+
+    - name: Verify there is exactly one VM to replace
+      ansible.builtin.assert:
+        that:
+          - old_vm_lookup.proxmox_vms | length == 1
+          - not (old_vm_lookup.proxmox_vms[0].template | default(false) | bool)
+        fail_msg: >-
+          Expected exactly one non-template VM named {{ replacement_vm }}, found
+          {{ old_vm_lookup.proxmox_vms | map(attribute='vmid') | join(', ') | default('none', true) }}.
+
+    - name: Save old VM information
+      ansible.builtin.set_fact:
+        old_vm: "{{ old_vm_lookup.proxmox_vms[0] }}"
+        old_vm_renamed: "{{ replacement_vm }}-{{ now(utc=true, fmt='%Y%m%d%H%M%S') }}"
+        vm_fqdn: >-
+          {{ replacement_vm if '.' in replacement_vm
+             else replacement_vm ~ '.' ~ proxmox_dns_domain }}
+
+    - name: Refuse to delete a protected VM
+      ansible.builtin.assert:
+        that:
+          - not (old_vm.config.protection | default(0) | bool)
+        fail_msg: >-
+          {{ replacement_vm }} (VMID {{ old_vm.vmid }}) has protection set.
+          Clear it in the web UI, or rerun with proxmox_old_vm_disposition=keep.
+      when: proxmox_old_vm_disposition == 'delete'
+
+    - name: Read the old VM's IP addresses
+      ansible.builtin.set_fact:
+        old_vm_ip_addresses: >-
+          {{ ((old_vm.network | default([])
+              | rejectattr('name', 'equalto', 'lo')
+              | selectattr('ip-addresses', 'defined')
+              | map(attribute='ip-addresses') | flatten
+              | selectattr('ip-address-type', 'equalto', 'ipv4')
+              | map(attribute='ip-address') | list)
+             + (old_vm.config.ipconfig0 | default('')
+                | regex_findall('ip=([0-9.]+)/'))) | unique }}
+
+    - name: Look up the template
+      community.proxmox.proxmox_vm_info:
+        vmid: "{{ proxmox_template_vmid | int }}"
+        type: qemu
+        config: current
+      register: template_lookup
+
+    - name: Verify the template exists and is safe to clone
+      ansible.builtin.assert:
+        that:
+          - template_lookup.proxmox_vms | length == 1
+          - >-
+            (template_lookup.proxmox_vms[0].template | default(false) | bool)
+            or (template_lookup.proxmox_vms[0].status == 'stopped')
+          - template_lookup.proxmox_vms[0].vmid | int != old_vm.vmid | int
+        fail_msg: >-
+          Template VMID {{ proxmox_template_vmid }} was not found, is a running
+          VM, or is the VM being replaced.
+
+    - name: Save template information
+      ansible.builtin.set_fact:
+        template_vm: "{{ template_lookup.proxmox_vms[0] }}"
+
+    # Disk values look like "pve-stg-vol_01:vm-8200-disk-0,discard=on,size=32G".
+    # A size with no suffix is in bytes. CD-ROMs and cloud-init drives are not
+    # disks to carry over.
+    - name: Build disk lists for the old VM and the template
+      ansible.builtin.set_fact:
+        replace_disks: >-
+          {%- set ns = namespace(disks=[]) -%}
+          {%- set factors = {'K': 1 / 1048576, 'M': 1 / 1024, 'G': 1, 'T': 1024, '': 1 / 1073741824} -%}
+          {%- for key, value in item.config.items() | sort -%}
+            {%- if key is match(proxmox_disk_buses)
+                  and 'media=cdrom' not in value
+                  and 'cloudinit' not in value -%}
+              {%- set size = value | regex_search('size=([0-9.]+)([KMGT]?)', '\\1', '\\2')
+                             | default(['0', 'G'], true) -%}
+              {%- set ns.disks = ns.disks + [{
+                    'disk': key,
+                    'storage': value.split(':') | first,
+                    'size_gb': ((size[0] | float) * factors[size[1]]) | round(0, 'ceil') | int
+                  }] -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ replace_disks | default({}) | combine({item.key: ns.disks}) }}
+      loop:
+        - key: old
+          config: "{{ old_vm.config }}"
+        - key: template
+          config: "{{ template_vm.config }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Verify the old VM has a disk on every bus slot the template uses
+      ansible.builtin.assert:
+        that:
+          - replace_disks.old | length > 0
+          - >-
+            replace_disks.template | map(attribute='disk')
+            | difference(replace_disks.old | map(attribute='disk')) | length == 0
+        fail_msg: >-
+          Template {{ template_vm.name }} has disk(s)
+          {{ replace_disks.template | map(attribute='disk') | join(', ') }} but
+          {{ replacement_vm }} has
+          {{ replace_disks.old | map(attribute='disk') | join(', ') | default('none', true) }}.
+          Refusing to continue.
+
+    # Template disks grow to the old VM's size (Proxmox cannot shrink them);
+    # disks the template lacks are added empty, as replace_vm_host.yml does.
+    - name: Build the replacement's disk plan
+      ansible.builtin.set_fact:
+        replace_disk_plan: >-
+          {%- set template_sizes = dict(replace_disks.template | map(attribute='disk')
+                                        | zip(replace_disks.template | map(attribute='size_gb'))) -%}
+          {%- set ns = namespace(plan=[]) -%}
+          {%- for disk in replace_disks.old -%}
+            {%- set ns.plan = ns.plan + [{
+                  'disk': disk.disk,
+                  'size_gb': [disk.size_gb, template_sizes[disk.disk] | default(0)] | max,
+                  'from_template': disk.disk in template_sizes,
+                  'resize': disk.disk in template_sizes and disk.size_gb > template_sizes[disk.disk]
+                }] -%}
+          {%- endfor -%}
+          {{ ns.plan }}
+
+    - name: Default the target node and storage to the old VM's
+      ansible.builtin.set_fact:
+        proxmox_target_node: "{{ proxmox_target_node | default(old_vm.node, true) }}"
+        proxmox_target_storage: >-
+          {{ proxmox_target_storage | default(replace_disks.old[0].storage, true) }}
+
+    - name: Look up the target storage
+      community.proxmox.proxmox_storage_info:
+      register: proxmox_storage_lookup
+
+    - name: Verify the target storage exists
+      ansible.builtin.assert:
+        that:
+          - proxmox_target_storage in
+            (proxmox_storage_lookup.proxmox_storages | map(attribute='storage'))
+        fail_msg: >-
+          Storage '{{ proxmox_target_storage }}' was not found. Set
+          proxmox_target_storage to one of
+          {{ proxmox_storage_lookup.proxmox_storages | map(attribute='storage') | join(', ') }}.
+
+    - name: Choose the disk format for the target storage
+      ansible.builtin.set_fact:
+        proxmox_disk_format: >-
+          {{ 'raw'
+             if (proxmox_storage_lookup.proxmox_storages
+                 | selectattr('storage', 'equalto', proxmox_target_storage)
+                 | map(attribute='type') | first) in proxmox_raw_only_storage_types
+             else proxmox_clone_format }}
+
+    - name: Work out the VMID range for the replacement
+      ansible.builtin.set_fact:
+        proxmox_vmid_min: >-
+          {{ (proxmox_vmid_ranges.values() | map('int')
+              | select('le', old_vm.vmid | int)
+              | select('gt', old_vm.vmid | int - proxmox_vmid_range_size | int)
+              | list | first)
+             | default(proxmox_vmid_ranges[proxmox_vm_group | default('')] | default(''), true) }}
+
+    - name: Verify the replacement has a VMID range
+      ansible.builtin.assert:
+        that:
+          - proxmox_vmid_min | string | length > 0
+          - proxmox_vmid_min | int != proxmox_vmid_ranges.Templates
+        fail_msg: >-
+          VMID {{ old_vm.vmid }} is outside every group range, or in the
+          Templates range. Set proxmox_vm_group to one of
+          {{ proxmox_vmid_ranges.keys() | reject('equalto', 'Templates') | join(', ') }}.
+
+    # VMs and containers share one VMID space, so look at both.
+    - name: List every VMID and name in the cluster
+      community.proxmox.proxmox_vm_info:
+        type: all
+      register: proxmox_all_vms_lookup
+
+    - name: Take the first free VMID in the range
+      ansible.builtin.set_fact:
+        new_vm_vmid: >-
+          {{ range(proxmox_vmid_min | int, proxmox_vmid_min | int + proxmox_vmid_range_size | int)
+             | reject('in', proxmox_all_vms_lookup.proxmox_vms | map(attribute='vmid') | map('int') | list)
+             | first | default('') }}
+
+    - name: Verify the VMID and the old VM's new name are free
+      ansible.builtin.assert:
+        that:
+          - new_vm_vmid | string | length > 0
+          - old_vm_renamed not in (proxmox_all_vms_lookup.proxmox_vms | map(attribute='name'))
+        fail_msg: >-
+          The range starting at {{ proxmox_vmid_min }} is full, or a VM is
+          already named {{ old_vm_renamed }}.
+
+    - name: Show the replacement plan
+      ansible.builtin.debug:
+        msg:
+          old_vmid: "{{ old_vm.vmid }}"
+          new_vmid: "{{ new_vm_vmid | int }}"
+          node: "{{ proxmox_target_node }}"
+          storage: "{{ proxmox_target_storage }} ({{ proxmox_disk_format }})"
+          disks: "{{ replace_disk_plan }}"
+
+    - name: Print out warning
+      ansible.builtin.debug:
+        msg:
+          - Ansible will now shut down the current {{ replacement_vm }} VM (VMID {{ old_vm.vmid }}) and rename it {{ old_vm_renamed }}.
+          - Then clone {{ template_vm.name }} into VMID {{ new_vm_vmid }} on {{ proxmox_target_node }}.
+          - The new VM will have {{ replace_disk_plan | length }} disk(s) on {{ proxmox_target_storage }}.
+          - The old VM will be {{ 'deleted' if proxmox_old_vm_disposition == 'delete' else 'kept, stopped, for forensics' }}.
+
+    - name: Shut down the old VM
+      community.proxmox.proxmox_kvm:
+        vmid: "{{ old_vm.vmid | int }}"
+        state: stopped
+        force: true
+        timeout: 300
+
+    # The replacement takes the old name and cloud-init address, so the old VM
+    # must never come back up on its own while the replacement is running.
+    - name: Rename the old VM and stop it starting on boot
+      community.proxmox.proxmox_kvm:
+        vmid: "{{ old_vm.vmid | int }}"
+        node: "{{ old_vm.node }}"
+        name: "{{ old_vm_renamed }}"
+        onboot: false
+        tags: >-
+          {{ (old_vm.config.tags | default('')).split(';') | select
+             | union([proxmox_replaced_tag]) | list }}
+        update: true
+
+    - name: Clone the template into the replacement VM
+      community.proxmox.proxmox_kvm:
+        clone: "{{ template_vm.name }}"
+        vmid: "{{ template_vm.vmid | int }}"
+        newid: "{{ new_vm_vmid | int }}"
+        name: "{{ replacement_vm }}"
+        node: "{{ template_vm.node }}"
+        target: >-
+          {{ proxmox_target_node
+             if proxmox_target_node != template_vm.node
+             else omit }}
+        storage: "{{ proxmox_target_storage }}"
+        full: true
+        format: "{{ proxmox_disk_format }}"
+        timeout: "{{ proxmox_clone_timeout }}"
+
+    - name: Read the replacement VM
+      community.proxmox.proxmox_vm_info:
+        vmid: "{{ new_vm_vmid | int }}"
+        type: qemu
+        config: current
+      register: new_vm_lookup
+      retries: 12
+      delay: 5
+      until: new_vm_lookup.proxmox_vms | length == 1
+
+    - name: Give the replacement the old VM's hardware and metadata
+      community.proxmox.proxmox_kvm:
+        vmid: "{{ new_vm_vmid | int }}"
+        node: "{{ new_vm_lookup.proxmox_vms[0].node }}"
+        name: "{{ replacement_vm }}"
+        cores: "{{ old_vm.config.cores | default(1) | int }}"
+        sockets: "{{ old_vm.config.sockets | default(1) | int }}"
+        memory: "{{ old_vm.config.memory | int }}"
+        balloon: "{{ old_vm.config.balloon | int if old_vm.config.balloon is defined else omit }}"
+        agent: "{{ old_vm.config.agent | default(proxmox_vm_agent) }}"
+        onboot: "{{ old_vm.config.onboot | default(0) | bool }}"
+        tags: "{{ (old_vm.config.tags | default('')).split(';') | select | list or omit }}"
+        description: >-
+          Replaced {{ old_vm_renamed }} (VMID {{ old_vm.vmid }}) from template
+          {{ template_vm.name }} (VMID {{ template_vm.vmid }}) on
+          {{ now(utc=true, fmt='%Y-%m-%d') }}.
+        update: true
+
+    - name: Carry over the old VM's cloud-init settings
+      community.proxmox.proxmox_kvm:
+        vmid: "{{ new_vm_vmid | int }}"
+        node: "{{ new_vm_lookup.proxmox_vms[0].node }}"
+        name: "{{ replacement_vm }}"
+        ciuser: "{{ old_vm.config.ciuser | default(proxmox_vm_ciuser) }}"
+        sshkeys: "{{ proxmox_vm_sshkeys if proxmox_vm_sshkeys | length > 0 else omit }}"
+        nameservers: "{{ old_vm.config.nameserver.split(' ') if old_vm.config.nameserver is defined else omit }}"
+        searchdomains: "{{ old_vm.config.searchdomain.split(' ') if old_vm.config.searchdomain is defined else omit }}"
+        ipconfig:
+          ipconfig0: "{{ old_vm.config.ipconfig0 | default(proxmox_vm_ipconfig0) }}"
+        update: true
+      when: new_vm_lookup.proxmox_vms[0].config.values() | map('string') | select('search', 'cloudinit') | list | length > 0
+
+    - name: Grow template disks to the old VM's sizes
+      community.proxmox.proxmox_disk:
+        vmid: "{{ new_vm_vmid | int }}"
+        disk: "{{ item.disk }}"
+        size: "{{ item.size_gb }}G"
+        state: resized
+      loop: "{{ replace_disk_plan | selectattr('resize') | list }}"
+      loop_control:
+        label: "{{ item.disk }} {{ item.size_gb }}G"
+
+    - name: Add the old VM's other disks, empty
+      community.proxmox.proxmox_disk:
+        vmid: "{{ new_vm_vmid | int }}"
+        disk: "{{ item.disk }}"
+        storage: "{{ proxmox_target_storage }}"
+        size: "{{ item.size_gb }}"
+        format: "{{ proxmox_disk_format }}"
+        state: present
+      loop: "{{ replace_disk_plan | rejectattr('from_template') | list }}"
+      loop_control:
+        label: "{{ item.disk }} {{ item.size_gb }}G"
+
+    - name: Power on replacement VM
+      community.proxmox.proxmox_kvm:
+        vmid: "{{ new_vm_vmid | int }}"
+        state: started
+        timeout: 300
+
+    # The Proxmox counterpart of waiting for VMware Tools. The old VM is only
+    # deleted once this succeeds.
+    - name: Wait for the replacement's guest agent to report an address
+      community.proxmox.proxmox_vm_info:
+        vmid: "{{ new_vm_vmid | int }}"
+        type: qemu
+        config: current
+        network: true
+      register: new_vm_info
+      retries: "{{ proxmox_agent_retries }}"
+      delay: "{{ proxmox_agent_delay }}"
+      until:
+        - new_vm_info.proxmox_vms is defined
+        - new_vm_info.proxmox_vms[0].network | default([]) | length > 0
+      failed_when: >-
+        new_vm_info.proxmox_vms is not defined
+        or new_vm_info.proxmox_vms[0].network | default([]) | length == 0
+
+    - name: Read the replacement's addresses
+      ansible.builtin.set_fact:
+        new_vm: "{{ new_vm_info.proxmox_vms[0] }}"
+        new_vm_ip_addresses: >-
+          {{ new_vm_info.proxmox_vms[0].network
+             | rejectattr('name', 'equalto', 'lo')
+             | selectattr('ip-addresses', 'defined')
+             | map(attribute='ip-addresses') | flatten
+             | selectattr('ip-address-type', 'equalto', 'ipv4')
+             | map(attribute='ip-address') | list }}
+
+    - name: Print out relevant details of old VM
+      vars:
+        msg: |
+             The VM you replaced had
+             a VMID of {{ old_vm.vmid }} on {{ old_vm.node }}
+             a NIC of {{ old_vm.config.net0 | default('none') }}
+             an IP address of {{ old_vm_ip_addresses | join(', ') | default('unknown', true) }}
+             {{ (old_vm.config.cores | default(1) | int) * (old_vm.config.sockets | default(1) | int) }} CPUs
+             {{ (old_vm.config.memory | int / 1024) }} GB of memory
+             {{ replace_disks.old | length }} disk(s), {{ replace_disks.old | map(attribute='size_gb') | sum }} GB
+      ansible.builtin.debug:
+        msg: "{{ msg.split('\n') }}"
+
+    - name: Print out relevant details of new VM
+      vars:
+        msg: |
+             The VM you just created has
+             a VMID of {{ new_vm.vmid }} on {{ new_vm.node }}
+             a NIC of {{ new_vm.config.net0 | default('none') }}
+             an IP address of {{ new_vm_ip_addresses | join(', ') | default('not yet assigned', true) }}
+             {{ (new_vm.config.cores | default(1) | int) * (new_vm.config.sockets | default(1) | int) }} CPUs
+             {{ (new_vm.config.memory | int / 1024) }} GB of memory
+             {{ replace_disk_plan | length }} disk(s), {{ replace_disk_plan | map(attribute='size_gb') | sum }} GB
+      ansible.builtin.debug:
+        msg: "{{ msg.split('\n') }}"
+
+    - name: Remove old VM
+      community.proxmox.proxmox_kvm:
+        vmid: "{{ old_vm.vmid | int }}"
+        state: absent
+        purge: true
+        timeout: 300
+      when: proxmox_old_vm_disposition == 'delete'
+
+    - name: Remove host from towerdeploy known hosts
+      ansible.builtin.known_hosts:
+        path: /home/deploy/.ssh/known_hosts
+        name: "{{ item.1 }}"
+        state: absent
+      delegate_to: "{{ item.0 }}"
+      loop: >-
+        {{ ['towerdeploy1.princeton.edu', 'towerdeploy-staging1.princeton.edu']
+           | product(([vm_fqdn] + old_vm_ip_addresses + new_vm_ip_addresses)
+                     | unique | list)
+           | list }}
+      remote_user: pulsys
+      become: true
+      become_user: deploy
+
+  post_tasks:
+    - name: Create summary report
+      ansible.builtin.set_fact:
+        replacement_summary: |
+          ========================================
+          VM REPLACEMENT SUMMARY
+          ========================================
+          VM Name: {{ replacement_vm }}
+          FQDN: {{ vm_fqdn }}
+          Cluster: {{ proxmox_api_host }}
+
+          OLD VM:
+          - VMID: {{ old_vm.vmid }} ({{ old_vm.node }})
+          - Status: {% if proxmox_old_vm_disposition == 'delete' %}Deleted{% else %}Stopped and renamed {{ old_vm_renamed }}{% endif %}
+
+          TEMPLATE:
+          - Name: {{ template_vm.name }} (VMID {{ template_vm.vmid }})
+          - Disks: {{ replace_disks.template | length }}
+          {% for disk in replace_disks.template %}
+          - Template Disk {{ disk.disk }}: {{ disk.size_gb }}GB
+          {% endfor %}
+
+          NEW VM:
+          - VMID: {{ new_vm.vmid }} ({{ new_vm.node }})
+          - IP: {{ new_vm_ip_addresses | join(', ') | default('Not yet assigned', true) }}
+          - CPUs: {{ (new_vm.config.cores | default(1) | int) * (new_vm.config.sockets | default(1) | int) }}
+          - Memory: {{ (new_vm.config.memory | int / 1024) }}GB
+          - Disks: {{ replace_disk_plan | length }} on {{ proxmox_target_storage }}
+          {% for disk in replace_disk_plan %}
+          - Disk {{ disk.disk }}: {{ disk.size_gb }}GB{{ '' if disk.from_template else ' (new, empty)' }}
+          {% endfor %}
+          ========================================
+
+    - name: Display final summary
+      ansible.builtin.debug:
+        msg: "{{ replacement_summary.split('\n') }}"
+
+    - name: Send information to slack
+      ansible.builtin.include_tasks:
+        file: slack_tasks_end_of_playbook.yml
