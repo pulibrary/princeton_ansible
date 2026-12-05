@@ -9,7 +9,7 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
                       CNAME adc-dev.lib.princeton.edu (172.20.80.19, keepalived VIP)
                       NGINX Plus stream, allow-listed
                         └─ Consul SRV _pgcat-staging._tcp.service.consul (resolver valid=5s)
-                            └─ Nomad job pgcat-staging, 2 allocs on distinct hosts, dynamic ports
+                            └─ Nomad job pgcat-staging, 2 allocs on distinct hosts, static ports 6432/9930
                                 └─ lib-postgres-staging1.princeton.edu:5432 (primary, SCRAM)
 ```
 
@@ -24,11 +24,15 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
 
 ## Design notes
 
-- **Why the load balancer.** Allocations move and get dynamic ports. The
-  staging NGINX Plus pair already proxies TCP to Nomad services by resolving
-  Consul SRV records (RabbitMQ, memcached); PgCat uses the same pattern, so
-  the hostname stays stable across reschedules and the Nomad clients need no
-  fixed port. Port 5432 was free on both adc-dev hosts (checked 2026-12-05).
+- **Why the load balancer.** Allocations move between clients. The staging
+  NGINX Plus pair already proxies TCP to Nomad services by resolving Consul
+  SRV records (RabbitMQ, memcached); PgCat uses the same pattern, so the
+  hostname stays stable across reschedules. Port 5432 was free on both adc-dev
+  hosts (checked 2026-12-05).
+- **Static ports.** PgCat listens on 6432 and serves metrics on 9930, on the
+  host as well as in the container. Neither port was in use on the staging
+  clients (checked 2026-12-05), and Nomad only places an allocation on a node
+  where both are free.
   NGINX does plain TCP passthrough; HTTP routing (Traefik) cannot carry the
   PostgreSQL protocol.
 - **Network access.** ufw on the LBs allows everything inbound, so the
