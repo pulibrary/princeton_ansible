@@ -28,6 +28,40 @@ pgcat_pools:
       - username: "pgcat_smoke"
         password: "{{ vault_pgcat_staging_smoke_password }}"
         pool_size: 2
+  # Application pools, ready to uncomment when an app's owners agree to move.
+  # The pool name matches the real database name, so an app only changes its
+  # host to lib-postgres-staging.princeton.edu. Session mode keeps Rails'
+  # prepared statements and advisory locks working unchanged.
+  #
+  # The credentials come from each app's own vault, which this playbook does
+  # not load yet: add the file to vars_files in playbooks/nomad_pgcat.yml
+  # (e.g. - ../group_vars/bibdata/vault.yml).
+  #
+  # Budget: sum(pool_size) x pgcat_instance_count must stay within
+  # max_server_connections above. 2 + 6 + 6 + 6 = 20 per allocation, 40 total,
+  # which is exactly the current cap; raise it before adding more.
+  #
+  # - name: "bibdata_alma_staging"                  # group_vars/bibdata/staging.yml bibdata_db
+  #   database: "bibdata_alma_staging"
+  #   upstream: "primary"
+  #   users:
+  #     - username: "{{ bibdata_db_username }}"     # group_vars/bibdata/vault.yml
+  #       password: "{{ bibdata_db_password }}"
+  #       pool_size: 6
+  # - name: "dpul_staging"                          # group_vars/dpul/staging.yml dpul_db_name
+  #   database: "dpul_staging"
+  #   upstream: "primary"
+  #   users:
+  #     - username: "dpul_staging"
+  #       password: "{{ vault_dpul_staging_db_password }}"   # group_vars/dpul/vault.yml
+  #       pool_size: 6
+  # - name: "pdc_describe_staging"                  # group_vars/pdc_describe/staging.yml
+  #   database: "pdc_describe_staging"
+  #   upstream: "primary"
+  #   users:
+  #     - username: "{{ vault_pdc_describe_staging_db_user }}"     # group_vars/pdc_describe/vault.yml
+  #       password: "{{ vault_pdc_describe_staging_db_password }}"
+  #       pool_size: 6
 
 # Create the login-only pgcat_smoke role on the primary. No database, no
 # grants: it can connect to "postgres" (PUBLIC CONNECT) and run SELECT 1.
