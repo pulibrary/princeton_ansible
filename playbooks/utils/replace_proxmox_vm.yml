@@ -10,7 +10,8 @@
 #
 #  The old VM is shut down, set not to start on boot and renamed
 #  <name>-<timestamp>. The replacement is cloned from the template with the
-#  old VM's name, CPU, memory and cloud-init network settings, onto the old VM's node and storage, and with a VMID from
+#  old VM's name, CPU, memory, MAC address, bridge, VLAN and cloud-init
+#  network settings, onto the old VM's node and storage, and with a VMID from
 #  the old VM's group range. Template disks are grown to the old VM's sizes and
 #  any extra disks the old VM had are added empty. Once the replacement's guest
 #  agent answers, the old VM is deleted or left stopped.
@@ -154,8 +155,22 @@
           Clear it in the web UI, or rerun with proxmox_old_vm_disposition=keep.
       when: proxmox_old_vm_disposition == 'delete'
 
-    - name: Read the old VM's IP addresses
+    # The replacement must keep the old MAC address to get on the network.
+    - name: Verify the old VM has a primary NIC
+      ansible.builtin.assert:
+        that:
+          - old_vm.config.net0 is defined
+        fail_msg: "{{ replacement_vm }} has no net0, so there is no MAC address to carry over."
+
+    # net0 looks like "virtio=BC:24:11:AA:BB:CC,bridge=vmbr0,firewall=1,tag=20".
+    # proxmox_nic rewrites the whole line, so every part is carried over.
+    - name: Read the old VM's NIC and IP addresses
       ansible.builtin.set_fact:
+        old_vm_nic_model: "{{ old_vm.config.net0.split(',')[0].split('=')[0] }}"
+        old_vm_mac: "{{ old_vm.config.net0.split(',')[0].split('=')[1] }}"
+        old_vm_bridge: "{{ old_vm.config.net0 | regex_search('bridge=([^,]+)', '\\1') | first }}"
+        old_vm_vlan_tag: "{{ old_vm.config.net0 | regex_search('tag=([0-9]+)', '\\1') | default([''], true) | first }}"
+        old_vm_firewall: "{{ 'firewall=1' in old_vm.config.net0 }}"
         old_vm_ip_addresses: >-
           {{ ((old_vm.network | default([])
               | rejectattr('name', 'equalto', 'lo')
@@ -334,7 +349,7 @@
       ansible.builtin.debug:
         msg:
           - Ansible will now shut down the current {{ replacement_vm }} VM (VMID {{ old_vm.vmid }}) and rename it {{ old_vm_renamed }}.
-          - Then clone {{ template_vm.name }} into VMID {{ new_vm_vmid }} on {{ replace_target_node }}.
+          - Then clone {{ template_vm.name }} into VMID {{ new_vm_vmid }} on {{ replace_target_node }}, on bridge {{ old_vm_bridge }}{{ (' VLAN ' ~ old_vm_vlan_tag) if old_vm_vlan_tag else '' }} with MAC {{ old_vm_mac }}.
           - The new VM will have {{ replace_disk_plan | length }} disk(s) on {{ replace_target_storage }}.
           - The old VM will be {{ 'deleted' if proxmox_old_vm_disposition == 'delete' else 'kept, stopped, for forensics' }}.
 
@@ -345,8 +360,8 @@
         force: true
         timeout: 300
 
-    # The replacement takes the old name and cloud-init address, so the old VM
-    # must never come back up on its own while the replacement is running.
+    # The replacement takes the old MAC, so the old VM must never come back up
+    # on its own while the replacement is running.
     - name: Rename the old VM and stop it starting on boot
       community.proxmox.proxmox_kvm:
         vmid: "{{ old_vm.vmid | int }}"
@@ -415,6 +430,17 @@
           ipconfig0: "{{ old_vm.config.ipconfig0 | default(proxmox_vm_ipconfig0) }}"
         update: true
       when: new_vm_lookup.proxmox_vms[0].config.values() | map('string') | select('search', 'cloudinit') | list | length > 0
+
+    - name: Give the replacement's NIC the old VM's MAC address
+      community.proxmox.proxmox_nic:
+        vmid: "{{ new_vm_vmid | int }}"
+        interface: net0
+        model: "{{ old_vm_nic_model }}"
+        mac: "{{ old_vm_mac }}"
+        bridge: "{{ old_vm_bridge }}"
+        tag: "{{ old_vm_vlan_tag | int if old_vm_vlan_tag else omit }}"
+        firewall: "{{ old_vm_firewall | bool }}"
+        state: present
 
     - name: Grow template disks to the old VM's sizes
       community.proxmox.proxmox_disk:
