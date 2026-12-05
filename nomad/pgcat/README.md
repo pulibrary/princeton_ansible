@@ -120,16 +120,20 @@ is a CNAME to adc-dev.lib.princeton.edu). Do not point it at a Nomad client.
 
 ## Smoke test
 
-```bash
-export PGPASSWORD="$(devbox run -- ansible-vault view group_vars/nomad_pgcat/vault.yml 2>/dev/null \
-  | sed -n 's/^vault_pgcat_staging_smoke_password: "\(.*\)"$/\1/p')"
+VPN addresses (172.20.192.0/19) are not in the LB allow-list, so a
+workstation gets `server closed the connection unexpectedly` and the LB logs
+`access forbidden by rule`. Run psql from a host on the library server
+network instead; lib-postgres-staging1 has psql. The password goes over ssh
+on stdin, not on a command line.
 
-# Before DNS exists, use the LB name; afterwards, the service name.
-for host in adc-dev.lib.princeton.edu lib-postgres-staging.princeton.edu; do
-  psql "host=$host port=5432 dbname=pgcat_smoke user=pgcat_smoke sslmode=prefer connect_timeout=5" \
-    -XAt -c "select current_user, current_database(), inet_server_addr(), pg_is_in_recovery()"
-done
-unset PGPASSWORD
+```bash
+v="$(devbox run -- ansible-vault view group_vars/nomad_pgcat/vault.yml 2>/dev/null \
+  | sed -n 's/^vault_pgcat_staging_smoke_password: "\(.*\)"$/\1/p')"
+printf '%s\n' "$v" | ssh pulsys@lib-postgres-staging1.princeton.edu '
+  read -r PGPASSWORD; export PGPASSWORD
+  psql "host=lib-postgres-staging.princeton.edu port=5432 dbname=pgcat_smoke user=pgcat_smoke sslmode=prefer connect_timeout=5" \
+    -XAt -c "select current_user, current_database(), inet_server_addr(), pg_is_in_recovery()" </dev/null'
+unset v
 ```
 
 Expected: `pgcat_smoke|postgres|172.20.80.197|f`: the role, the upstream
