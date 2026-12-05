@@ -134,10 +134,13 @@
       register: proxmox_all_vms_lookup
       when: proxmox_vm_vmid | default('') | string | length == 0
 
+    # Defaults are stored under create_* names: Tower sends a blank survey
+    # answer as an empty extra var, which would outrank set_fact.
     - name: Reuse the VM's VMID or take the first free one in the range
       ansible.builtin.set_fact:
-        proxmox_vm_vmid: >-
-          {{ (proxmox_all_vms_lookup.proxmox_vms
+        create_vmid: >-
+          {{ proxmox_vm_vmid if proxmox_vm_vmid | default('') | string | length > 0
+             else ((proxmox_all_vms_lookup.proxmox_vms
               | selectattr('name', 'equalto', proxmox_vm_name)
               | map(attribute='vmid') | map('int')
               | select('ge', proxmox_vmid_min | int)
@@ -148,18 +151,17 @@
                                       | map(attribute='vmid') | map('int')
                                       | list)
                        | list, true)
-             | first | default('') }}
-      when: proxmox_vm_vmid | default('') | string | length == 0
+             | first | default('')) }}
 
     - name: Verify the VMID is in the group's range
       ansible.builtin.assert:
         that:
-          - proxmox_vm_vmid | string | length > 0
-          - proxmox_vm_vmid | int >= proxmox_vmid_min | int
-          - proxmox_vm_vmid | int <= proxmox_vmid_max | int
-          - proxmox_template_vmid | int != proxmox_vm_vmid | int
+          - create_vmid | string | length > 0
+          - create_vmid | int >= proxmox_vmid_min | int
+          - create_vmid | int <= proxmox_vmid_max | int
+          - proxmox_template_vmid | int != create_vmid | int
         fail_msg: >-
-          VMID '{{ proxmox_vm_vmid }}' is not usable for {{ proxmox_vm_group }},
+          VMID '{{ create_vmid }}' is not usable for {{ proxmox_vm_group }},
           which owns {{ proxmox_vmid_min }}-{{ proxmox_vmid_max }}, or that
           range is full.
 
@@ -189,9 +191,9 @@
     # The disk is configured as "<storage>:<volume>,<options>".
     - name: Default the target node and storage to the source VM's
       ansible.builtin.set_fact:
-        proxmox_target_node: >-
+        create_target_node: >-
           {{ proxmox_target_node | default(proxmox_source_vm.node, true) }}
-        proxmox_target_storage: >-
+        create_target_storage: >-
           {{ proxmox_target_storage
              | default(proxmox_default_storages[proxmox_api_host], true)
              | default((proxmox_source_vm.config[proxmox_vm_disk]
@@ -199,7 +201,7 @@
 
     - name: Look up the requested target VMID
       community.proxmox.proxmox_vm_info:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         type: qemu
         config: current
       register: proxmox_target_id_lookup
@@ -224,7 +226,7 @@
             (proxmox_target_name_lookup.proxmox_vms | length == 0)
             or
             (proxmox_target_name_lookup.proxmox_vms[0].vmid | int
-             == proxmox_vm_vmid | int)
+             == create_vmid | int)
         fail_msg: >-
           The requested VMID or VM name is already assigned to a different VM.
           Choose a unique proxmox_vm_vmid and proxmox_vm_name.
@@ -238,10 +240,10 @@
     - name: Verify the target storage exists
       ansible.builtin.assert:
         that:
-          - proxmox_target_storage in
+          - create_target_storage in
             (proxmox_storage_lookup.proxmox_storages | map(attribute='storage'))
         fail_msg: >-
-          Storage '{{ proxmox_target_storage }}' was not found, or the source
+          Storage '{{ create_target_storage }}' was not found, or the source
           VM has no {{ proxmox_vm_disk }} disk to take it from. Set
           proxmox_target_storage to one of
           {{ proxmox_storage_lookup.proxmox_storages | map(attribute='storage') | join(', ') }}.
@@ -251,7 +253,7 @@
         proxmox_clone_disk_format: >-
           {{ 'raw'
              if (proxmox_storage_lookup.proxmox_storages
-                 | selectattr('storage', 'equalto', proxmox_target_storage)
+                 | selectattr('storage', 'equalto', create_target_storage)
                  | map(attribute='type') | first) in proxmox_raw_only_storage_types
              else proxmox_clone_format }}
 
@@ -259,14 +261,14 @@
       community.proxmox.proxmox_kvm:
         clone: "{{ proxmox_source_vm.name }}"
         vmid: "{{ proxmox_template_vmid | int }}"
-        newid: "{{ proxmox_vm_vmid | int }}"
+        newid: "{{ create_vmid | int }}"
         name: "{{ proxmox_vm_name }}"
         node: "{{ proxmox_source_vm.node }}"
         target: >-
-          {{ proxmox_target_node
-             if proxmox_target_node != proxmox_source_vm.node
+          {{ create_target_node
+             if create_target_node != proxmox_source_vm.node
              else omit }}
-        storage: "{{ proxmox_target_storage }}"
+        storage: "{{ create_target_storage }}"
         full: "{{ proxmox_clone_full }}"
         format: >-
           {{ proxmox_clone_disk_format if proxmox_clone_full else 'unspecified' }}
@@ -276,7 +278,7 @@
 
     - name: Read the cloned or existing target VM
       community.proxmox.proxmox_vm_info:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         type: qemu
         config: current
       register: proxmox_target_lookup
@@ -290,7 +292,7 @@
 
     - name: Configure VM hardware and metadata
       community.proxmox.proxmox_kvm:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         name: "{{ proxmox_vm_name }}"
         node: "{{ proxmox_target_vm.node }}"
         cores: "{{ proxmox_vm_cores | int }}"
@@ -306,7 +308,7 @@
 
     - name: Configure cloud-init values
       community.proxmox.proxmox_kvm:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         name: "{{ proxmox_vm_name }}"
         node: "{{ proxmox_target_vm.node }}"
         ciuser: "{{ proxmox_vm_ciuser }}"
@@ -330,7 +332,7 @@
 
     - name: Configure the primary NIC without changing its MAC address
       community.proxmox.proxmox_nic:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         name: "{{ proxmox_vm_name }}"
         interface: "{{ proxmox_vm_nic }}"
         bridge: "{{ proxmox_vm_bridge }}"
@@ -345,7 +347,7 @@
 
     - name: Grow the root disk when a larger size was requested
       community.proxmox.proxmox_disk:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         disk: "{{ proxmox_vm_disk }}"
         size: "{{ proxmox_vm_disk_size }}"
         state: resized
@@ -355,7 +357,7 @@
 
     - name: Start the VM
       community.proxmox.proxmox_kvm:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         state: started
         timeout: 300
       when: proxmox_vm_start | bool
@@ -363,12 +365,12 @@
     - name: Show deployment summary
       ansible.builtin.debug:
         msg:
-          vmid: "{{ proxmox_vm_vmid | int }}"
+          vmid: "{{ create_vmid | int }}"
           name: "{{ proxmox_vm_name }}"
           source_vmid: "{{ proxmox_template_vmid | int }}"
           source_name: "{{ proxmox_source_vm.name }}"
           node: "{{ proxmox_target_vm.node }}"
-          storage: "{{ proxmox_target_storage }}"
+          storage: "{{ create_target_storage }}"
           bridge: "{{ proxmox_vm_bridge }}"
           cloud_init_ip: >-
             {{ proxmox_vm_ipconfig0
