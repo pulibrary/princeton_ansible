@@ -6,7 +6,7 @@ checks it, stores it in the job's Nomad Variable, and hands off to
 `roles/nomad_app` to create any upstream roles and to plan and run the job.
 
 Staging serves `lib-postgres-staging.princeton.edu:5432`. The deployment
-details (traffic path, DNS, smoke test, rollback) are in
+details (traffic path, smoke test, rollback) are in
 [`nomad/pgcat/README.md`](../../nomad/pgcat/README.md).
 
 ## Flow

@@ -41,8 +41,9 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
   `SSLRequest`, so `sslmode=prefer` (the libpq default) connects in
   plaintext, `sslmode=require` fails. PostgreSQL negotiates TLS inside the
   protocol, so the LB cannot terminate it. Enabling it means a certificate for
-  lib-postgres-staging.princeton.edu (OIT, see
-  `roles/nginxplus/ADDHOSTS.md`), cert/key in the Nomad Variable, two more
+  lib-postgres-staging.princeton.edu (issue it with
+  `playbooks/utils/certinext_incommon_certbot.yml`), cert/key in the Nomad
+  Variable, two more
   `template` blocks rendering them into `secrets/`, and
   `tls_certificate`/`tls_private_key` in the role template.
 - **Secrets.** The rendered `pgcat.toml` (passwords included) is stored as
@@ -64,8 +65,7 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
   (2024-08-30) is the latest tagged release; config keys were checked against
   that tag's `CONFIG.md`, `pgcat.toml` and `src/config.rs`. Where they
   disagree the source wins (e.g. `validate_config`, not `verify_config`;
-  `query_parser_enabled` defaults to false). Upstream activity has slowed
-  (last push 2025-02); revisit if a newer release appears.
+  `query_parser_enabled` defaults to false).
 - **Sizing.** 2 allocations × `pool_size` per user. The staging primary has
   `max_connections = 400` with ~210 in use; the role refuses configs that
   would let PgCat open more than `max_server_connections` (40).
@@ -104,19 +104,6 @@ ssh pulsys@adc-dev1.lib.princeton.edu "sudo nginx -t && sudo ss -ltn '( sport = 
 
 `-t update_conf` uploads and reloads but skips the role's `nginx -t`
 validation task, hence the explicit check.
-
-## DNS
-
-`princeton.edu` names are registered with OIT, not in this repository. Once
-the LB step is done, request through networkregistration.princeton.edu (or
-ping #Operations, per `roles/nginxplus/ADDHOSTS.md`):
-
-```
-lib-postgres-staging.princeton.edu.  CNAME  adc-dev.lib.princeton.edu.
-```
-
-This matches the other staging services (e.g. lib-solr9-staging.princeton.edu
-is a CNAME to adc-dev.lib.princeton.edu). Do not point it at a Nomad client.
 
 ## Smoke test
 
@@ -169,5 +156,3 @@ nomad var purge nomad/jobs/pgcat-staging
 # Remove the smoke-test role (only if no pool uses it).
 ssh pulsys@lib-postgres-staging1.princeton.edu "sudo -u postgres psql -c 'DROP ROLE pgcat_smoke'"
 ```
-
-Ask OIT to delete the CNAME if the service is retired.
