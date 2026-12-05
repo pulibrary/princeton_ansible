@@ -28,6 +28,15 @@ pgcat_pools:
       - username: "pgcat_smoke"
         password: "{{ vault_pgcat_staging_smoke_password }}"
         pool_size: 2
+  # approvals staging (group_vars/approvals/staging.yml app_db_host points
+  # here). Pool name = real database name, so APP_DB is unchanged.
+  - name: "{{ vault_approvals_staging_db_name }}"
+    database: "{{ vault_approvals_staging_db_name }}"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_approvals_staging_db_user }}"
+        password: "{{ vault_approvals_staging_db_password }}"
+        pool_size: 6
   # Application pools, ready to uncomment when an app's owners agree to move.
   # The pool name matches the real database name, so an app only changes its
   # host to lib-postgres-staging.princeton.edu. Session mode keeps Rails'
@@ -38,8 +47,9 @@ pgcat_pools:
   # (e.g. - ../group_vars/bibdata/vault.yml).
   #
   # Budget: sum(pool_size) x pgcat_instance_count must stay within
-  # max_server_connections above. 2 + 6 + 6 + 6 = 20 per allocation, 40 total,
-  # which is exactly the current cap; raise it before adding more.
+  # max_server_connections above. Today 2 + 6 = 8 per allocation, 16 total.
+  # All three examples below would make it 26 per allocation, 52 total, over
+  # the 40 cap: raise it (the primary has headroom) before adding them all.
   #
   # - name: "bibdata_alma_staging"                  # group_vars/bibdata/staging.yml bibdata_db
   #   database: "bibdata_alma_staging"
