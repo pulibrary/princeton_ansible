@@ -1,0 +1,55 @@
+---
+- name: PgCat | validate inputs
+  ansible.builtin.import_tasks: validate.yml
+
+- name: PgCat | render pgcat.toml
+  ansible.builtin.set_fact:
+    pgcat_config_toml: "{{ lookup('ansible.builtin.template', 'pgcat.toml.j2') }}"
+  no_log: true
+
+# Parse the rendered file on the controller before it goes anywhere. The
+# module arguments (stdin) hold passwords, so the task is no_log and the
+# sanitized checker output is surfaced by the next task.
+- name: PgCat | check rendered pgcat.toml
+  delegate_to: localhost
+  become: false
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "-I"
+      - "{{ role_path }}/files/check_pgcat_config.py"
+    stdin: "{{ pgcat_config_toml }}"
+  register: pgcat_config_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+
+- name: PgCat | report pgcat.toml check
+  ansible.builtin.assert:
+    that:
+      - pgcat_config_check.rc == 0
+    fail_msg: "{{ pgcat_config_check.stderr_lines | default(['checker did not run']) }}"
+    success_msg: "{{ pgcat_config_check.stdout }}"
+
+# The checksum goes into the job spec so a config change creates a new job
+# version and rolls out one health-checked allocation at a time. It is keyed
+# with the admin password so the job spec, which more people can read than
+# the Nomad Variable, gives no offline oracle for the pool passwords.
+- name: PgCat | compute config checksum
+  ansible.builtin.set_fact:
+    pgcat_config_checksum: "{{ ((pgcat_admin_password ~ pgcat_config_toml) | hash('sha256'))[:16] }}"
+  no_log: true
+
+# nomad_app puts PGCAT_TOML into nomad/jobs/<job>, creates any upstream roles,
+# then plans and runs the job with the extra -var flags.
+# nomad_app's inputs are unprefixed by design (shared by every Nomad playbook).
+- name: PgCat | provision and deploy through nomad_app  # noqa: var-naming[no-role-prefix]
+  ansible.builtin.include_role:
+    name: nomad_app
+  vars:
+    nomad_vars: "{{ {pgcat_nomad_var_name: {'PGCAT_TOML': pgcat_config_toml}} }}"
+    nomad_job_vars:
+      config_checksum: "{{ pgcat_config_checksum }}"
+      instance_count: "{{ pgcat_instance_count | int }}"
+    database_connections: "{{ pgcat_database_connections }}"
