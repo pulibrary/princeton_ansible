@@ -1,0 +1,43 @@
+---
+# PgCat staging: lib-postgres-staging.princeton.edu:5432 -> adc-dev (NGINX Plus
+# stream) -> Consul service pgcat-staging -> lib-postgres-staging1.
+# Loaded by playbooks/nomad_pgcat.yml. Secrets live in vault.yml next to this.
+pgcat_instance_count: 2
+pgcat_admin_username: "pgcat_admin"
+pgcat_admin_password: "{{ vault_pgcat_staging_admin_password }}"
+
+# lib-postgres-staging1 is the PostgreSQL 15 primary (group_vars/postgresql/
+# staging.yml postgres_leader;
+# lib-postgres-staging2 is a warm standby, not a readable replica, so it is not
+# listed. max_connections there is 400 with ~210 in use; 40 caps what PgCat
+# may take until applications are moved behind it deliberately.
+pgcat_upstreams:
+  primary:
+    host: "lib-postgres-staging1.princeton.edu"
+    port: 5432
+    max_server_connections: 40
+
+# Start with a single smoke-test pool. Application pools are added when their
+# owners choose to switch; nothing here changes existing app connections.
+pgcat_pools:
+  - name: "pgcat_smoke"
+    database: "postgres"
+    upstream: "primary"
+    pool_mode: "session"
+    users:
+      - username: "pgcat_smoke"
+        password: "{{ vault_pgcat_staging_smoke_password }}"
+        pool_size: 2
+
+# Create the login-only pgcat_smoke role on the primary. No database, no
+# grants: it can connect to "postgres" (PUBLIC CONNECT) and run SELECT 1.
+# roles/nomad_app also ensures the Nomad staging clients are in pg_hba (they
+# already are, so that is a no-op).
+pgcat_database_connections:
+  - db_host: "lib-postgres-staging1.princeton.edu"
+    db_admin_user: "postgres"
+    db_user: "pgcat_smoke"
+    db_password: "{{ vault_pgcat_staging_smoke_password }}"
+# Needed by roles/nomad_app's pg_hba task and reload handler.
+postgres_version: "15"
+db_host: "lib-postgres-staging1.princeton.edu"
