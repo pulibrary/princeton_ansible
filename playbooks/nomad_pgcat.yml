@@ -1,0 +1,32 @@
+---
+# PgCat connection pooler on Nomad. Staging only for now:
+#   ansible-playbook playbooks/nomad_pgcat.yml
+# Clients use lib-postgres-staging.princeton.edu:5432. See roles/pgcat/README.md.
+- name: Nomad PgCat | Provision Variables & Deploy
+  # Staging workloads run in the production Nomad cluster's staging node pool;
+  # the nomad commands run from the controller, [0] just picks one host.
+  hosts: "nomad_production[0]"
+  remote_user: pulsys
+  become: true
+
+  vars_files:
+    # This will auto include group_vars/nomad_production.yml
+    # This will auto include group_vars/nomad_servers.yml
+    - ../group_vars/nomad/vault.yml
+    - ../group_vars/nomad_pgcat/vault.yml
+    # Credentials for application pools, read from each app's own vault.
+    - ../group_vars/approvals/vault.yml
+    - "../group_vars/nomad_pgcat/{{ runtime_env | default('staging') }}.yml"
+  vars:
+    nomad_hcl: "{{ playbook_dir }}/../nomad/pgcat/deploy/{{ runtime_env | default('staging') }}.hcl"
+
+  pre_tasks:
+    - name: Nomad PgCat | only staging is defined
+      ansible.builtin.assert:
+        that:
+          - runtime_env | default('staging') == 'staging'
+        fail_msg: "PgCat is only set up for staging; there is no production config yet."
+        quiet: true
+
+  roles:
+    - role: roles/pgcat
