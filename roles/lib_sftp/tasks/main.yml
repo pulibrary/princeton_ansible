@@ -265,6 +265,37 @@
     - Validate sshd configuration
     - Restart sshd
 
+# sshd refuses to start when Subsystem sftp is defined twice ("Subsystem 'sftp'
+# already defined"), so the drop-in's internal-sftp line cannot sit alongside
+# the one the OS ships in sshd_config. Comment the host's line out with a marker
+# while the drop-in provides its own, and put it back if logging is turned off,
+# so the host is never left without an sftp subsystem.
+- name: Lib_sftp | Comment out the host's own sftp subsystem
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^(Subsystem\s+sftp\s.*)$'
+    line: '#lib_sftp# \1'
+    backrefs: true
+  when:
+    - lib_sftp_manage_sshd | bool
+    - lib_sftp_sftp_logging | bool
+  notify:
+    - Validate sshd configuration
+    - Restart sshd
+
+- name: Lib_sftp | Restore the host's own sftp subsystem
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^#lib_sftp# (Subsystem\s+sftp\s.*)$'
+    line: '\1'
+    backrefs: true
+  when:
+    - lib_sftp_manage_sshd | bool
+    - not (lib_sftp_sftp_logging | bool)
+  notify:
+    - Validate sshd configuration
+    - Restart sshd
+
 # Which methods sshd offers these accounts: keys where they are configured, and
 # a password only where the remote partner cannot manage a key.
 - name: Lib_sftp | Configure sshd for the transfer accounts
