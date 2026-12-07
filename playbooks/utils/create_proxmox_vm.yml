@@ -38,7 +38,7 @@
     proxmox_default_storages:
       pve-sandbox.lib.princeton.edu: hp3par-lvm01
       pve-staging.lib.princeton.edu: pve-stg-vol_01
-    proxmox_vm_bridge: vmbr0
+    proxmox_vm_bridge: libnetpvt
 
     # Clone options.
     proxmox_clone_full: true
@@ -88,7 +88,8 @@
     proxmox_vm_disk: scsi0
     proxmox_vm_disk_size: null
 
-    proxmox_vm_start: true
+    # The VM is left powered off: the network hands out fixed DHCP leases, so
+    # the new MAC address in the summary has to be registered before it boots.
 
   module_defaults:
     group/community.proxmox.proxmox:
@@ -386,12 +387,12 @@
         - create_disk_grows is defined
         - create_disk_grows | bool
 
-    - name: Start the VM
-      community.proxmox.proxmox_kvm:
+    - name: Read the VM's final configuration
+      community.proxmox.proxmox_vm_info:
         vmid: "{{ create_vmid | int }}"
-        state: started
-        timeout: 300
-      when: proxmox_vm_start | bool
+        type: qemu
+        config: current
+      register: proxmox_final_lookup
 
     - name: Show deployment summary
       ansible.builtin.debug:
@@ -403,9 +404,14 @@
           node: "{{ proxmox_target_vm.node }}"
           storage: "{{ create_target_storage }}"
           bridge: "{{ proxmox_vm_bridge }}"
+          mac_address: >-
+            {{ proxmox_final_lookup.proxmox_vms[0].config[proxmox_vm_nic]
+               | default('') | regex_search('([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}')
+               | default('not found', true) | upper }}
           cloud_init_ip: >-
             {{ proxmox_vm_ipconfig0
                if proxmox_cloud_init_enabled | bool
                else 'inherited from source' }}
-          desired_state: >-
-            {{ 'started' if proxmox_vm_start | bool else 'stopped' }}
+          state: >-
+            stopped; register the MAC address for its fixed lease, then
+            start it in the Proxmox web UI
