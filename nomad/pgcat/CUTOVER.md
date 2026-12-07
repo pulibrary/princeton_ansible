@@ -449,35 +449,6 @@ is 0.
 Post in #infrastructure that `lib-postgres-staging1` is now the new server
 and old1 is stopped, pending retirement.
 
-## If DNS can't be swapped on the spot
-
-Make PgCat the switch instead, and let DNS catch up later:
-
-1. Before the day, prepare a branch that changes `lib-postgres-staging1` to
-   `lib-postgres-staging3` in `group_vars/nomad_pgcat/staging.yml`
-   (lines 17, 175 and 181, all three together), and test it with
-   `ansible-playbook playbooks/nomad_pgcat.yml --check --diff`.
-2. At cutover step 6, deploy that branch instead of swapping DNS. Nomad rolls
-   the two allocations; logins on the one not yet rolled fail until it does.
-3. abid and catalog_cluster still point at old1 by name. Repoint them by hand
-   during the window, or accept that abid is down until DNS moves.
-4. When DNS has been swapped, revert the PgCat branch (back to
-   `lib-postgres-staging1`) and redeploy, then do cutover steps 8–10.
-
-## Rollback
-
-- **Before step 4 (promotion):** nothing has changed. Start old1 again
-  (`systemctl enable --now postgresql@15-main`) and you're back where you
-  started. new1 is still a standby.
-- **After step 4, before apps write to new1 (this includes step 5a):** you can still go back. Stop
-  new1, start old1, and put DNS back (`lib-postgres-staging1` →
-  172.20.80.197), then restart PgCat again. The DNS change takes a TTL to
-  reach everyone. new1 is now on a different timeline and must be rebuilt as
-  a standby (`pg_basebackup` from old1).
-- **After apps have written to new1:** roll forward only. Going back to old1
-  would throw away those writes. If old1 is needed again, rebuild it as a
-  standby of new1.
-
 ## Afterwards
 
 Repo changes:
