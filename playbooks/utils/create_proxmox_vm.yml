@@ -345,6 +345,37 @@
         state: present
       when: proxmox_configure_nic | bool
 
+    # A size without a leading + is the size the disk should end up, and
+    # Proxmox refuses one smaller than the disk, such as a survey default
+    # below the template's size. Only resize when it would grow the disk.
+    - name: Work out whether the requested disk size grows the disk
+      ansible.builtin.set_fact:
+        create_disk_current_bytes: >-
+          {{ (proxmox_target_vm.config[proxmox_vm_disk] | default('')
+              | regex_search('size=([0-9.]+[KMGT]?)', '\1') | default([], true)
+              | first | default('0')) | human_to_bytes }}
+        create_disk_grows: >-
+          {{ (proxmox_vm_disk_size | string).startswith('+')
+             or ((proxmox_vm_disk_size | string) | human_to_bytes | int)
+                > ((proxmox_target_vm.config[proxmox_vm_disk] | default('')
+                    | regex_search('size=([0-9.]+[KMGT]?)', '\1')
+                    | default([], true) | first | default('0'))
+                   | human_to_bytes | int) }}
+      when:
+        - proxmox_vm_disk_size is not none
+        - proxmox_vm_disk_size | string | length > 0
+
+    - name: Note a requested disk size that would not grow the disk
+      ansible.builtin.debug:
+        msg: >-
+          {{ proxmox_vm_disk }} is already
+          {{ create_disk_current_bytes | int | human_readable }}, so the
+          requested size {{ proxmox_vm_disk_size }} was skipped. Proxmox
+          cannot shrink disks; ask for a larger size or +<n>G to grow it.
+      when:
+        - create_disk_grows is defined
+        - not create_disk_grows | bool
+
     - name: Grow the root disk when a larger size was requested
       community.proxmox.proxmox_disk:
         vmid: "{{ create_vmid | int }}"
@@ -352,8 +383,8 @@
         size: "{{ proxmox_vm_disk_size }}"
         state: resized
       when:
-        - proxmox_vm_disk_size is not none
-        - proxmox_vm_disk_size | string | length > 0
+        - create_disk_grows is defined
+        - create_disk_grows | bool
 
     - name: Start the VM
       community.proxmox.proxmox_kvm:
