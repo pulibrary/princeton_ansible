@@ -66,17 +66,6 @@ You can track successful user turnstile challenges from the logs by finding all 
 
 [Cloudflare](https://dash.cloudflare.com/login) also has some analytics if you log in, select "Turnstile" in the left menu, and then click "view analytics". You can see how many challenges were issued vs. solved, solution type, and token validation.
 
-## When Bots Attack
-
-In your load balancer nginx configuration for protected applications you'll see lines like:
-
-```
-server service.consul service=lowchallenge.traefik-wall-production resolve max_fails=0;
-# server service.consul service=highchallenge.traefik-wall-production resolve max_fails=0;
-```
-
-If a site is under attack then you can uncomment the `highchallenge` line and comment the `lowchallenge`, reload the nginx config, and all visits will be challenged, effectively taking all bot traffic off the application servers.
-
 ## Troubleshooting
 
 If everything is working, you should be able to visit the `/challenge` path for your application and see a cloudflare turnstile widget. If you don't get that, try some of these things:
