@@ -73,7 +73,7 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
 - **Sizing.** 2 allocations × `pool_size` per user. The staging primary has
   `max_connections = 400` with ~210 in use before the apps moved; the role
   refuses configs that would let PgCat open more than
-  `max_server_connections` (300).
+  `max_server_connections` (320).
 
 ## Prerequisites
 
