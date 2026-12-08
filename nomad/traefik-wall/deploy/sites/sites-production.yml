@@ -20,9 +20,16 @@ http:
         - protected-sites
 
     apply-bot-wall:
-      rule: "!Header(`Sec-Fetch-Dest`, `empty`)"
+      rule: "!Header(`Sec-Fetch-Dest`, `empty`) && !Header(`X-Forwarded-Host`, `dpul.princeton.edu`)"
       middlewares:
         - captcha-protect
+      parentRefs:
+        - protected-sites
+
+    apply-bot-wall-dpul:
+      rule: "!Header(`Sec-Fetch-Dest`, `empty`) && Header(`X-Forwarded-Host`, `dpul.princeton.edu`)"
+      middlewares:
+        - captcha-protect-dpul
       parentRefs:
         - protected-sites
 
@@ -48,7 +55,7 @@ http:
       service: dpul-production
       rule: "Header(`X-Forwarded-Host`, `dpul.princeton.edu`)"
       parentRefs:
-        - apply-bot-wall
+        - apply-bot-wall-dpul
         - skip-bot-wall
 
     dss-production:
