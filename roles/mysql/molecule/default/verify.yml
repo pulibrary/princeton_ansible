@@ -3,19 +3,18 @@
   hosts: all
   gather_facts: false
   tasks:
-  - name: Check mariadb package status
-    ansible.builtin.package:
-      name: "{{ item }}"
-      state: present
-    check_mode: true
-    register: pkg_status
-    loop:
-      - mariadb-server-10.6
+  - name: Gather installed packages
+    ansible.builtin.package_facts:
 
-  - name: Test for mariadb packages
+  - name: Test that MariaDB comes from the pinned 11.8 series
     ansible.builtin.assert:
       that:
-        - not pkg_status.changed
+        - "'mariadb-server' in ansible_facts.packages"
+        - "'mariadb-server-compat' in ansible_facts.packages"
+        - ansible_facts.packages['mariadb-server'][0].version is search('^([0-9]+:)?11\\.8\\.')
+      fail_msg: >-
+        Expected mariadb-server 11.8 from the MariaDB repository, found
+        {{ ansible_facts.packages.get('mariadb-server', [{'version': 'none'}])[0].version }}
 
   - name: Read the server configuration
     ansible.builtin.slurp:
@@ -30,6 +29,16 @@
         - "'slow_query_log_file = /var/log/mysql/mysql_slow.log' in config"
         - "'long_query_time = 2' in config"
       fail_msg: "MariaDB is not configured to write the logs SigNoz collects"
+    vars:
+      config: "{{ server_config.content | b64decode }}"
+
+  - name: Test that the server keeps the pre-11.8 collation
+    ansible.builtin.assert:
+      that:
+        - "'character-set-server = utf8mb4' in config"
+        - "'collation-server = utf8mb4_general_ci' in config"
+        - "'character_set_collations = utf8mb4=utf8mb4_general_ci,utf8mb3=utf8mb3_general_ci' in config"
+      fail_msg: "MariaDB would fall back to the 11.8 uca1400 collation defaults"
     vars:
       config: "{{ server_config.content | b64decode }}"
 
