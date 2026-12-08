@@ -71,8 +71,9 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
   disagree the source wins (e.g. `validate_config`, not `verify_config`;
   `query_parser_enabled` defaults to false).
 - **Sizing.** 2 allocations × `pool_size` per user. The staging primary has
-  `max_connections = 400` with ~210 in use; the role refuses configs that
-  would let PgCat open more than `max_server_connections` (40).
+  `max_connections = 400` with ~210 in use before the apps moved; the role
+  refuses configs that would let PgCat open more than
+  `max_server_connections` (300).
 
 ## Prerequisites
 
