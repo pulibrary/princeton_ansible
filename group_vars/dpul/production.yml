@@ -290,7 +290,68 @@ otel_receivers:
       memory: {}
       network: {}
 
+  http_check/solr:
+    collection_interval: 60s
+    targets:
+      - endpoint: 'http://localhost/health.json?providers[]=solrstatus'
+        method: GET
+
+  http_check/postgres:
+    collection_interval: 60s
+    targets:
+      - endpoint: 'http://localhost/health.json?providers[]=database'
+        method: GET
+
+  http_check/redis:
+    collection_interval: 60s
+    targets:
+      - endpoint: 'http://localhost/health.json?providers[]=redis'
+        method: GET
+
+  http_check/smtp:
+    collection_interval: 60s
+    targets:
+      - endpoint: 'http://localhost/health.json?providers[]=smtpstatus'
+        method: GET
+
+  http_check/mounts:
+    collection_interval: 60s
+    targets:
+      - endpoint: 'http://localhost/health.json?providers[]=mountstatus'
+        method: GET
+
 otel_processors:
+  # to add attributes to specific metrics
+  resource/solr:
+    attributes:
+      - key: health_monitor.target.service
+        value: solr
+        action: upsert
+
+  resource/postgres:
+    attributes:
+      - key: health_monitor.target.service
+        value: postgres
+        action: upsert
+
+  resource/redis:
+    attributes:
+      - key: health_monitor.target.service
+        value: redis
+        action: upsert
+
+  resource/smtp:
+    attributes:
+      - key: health_monitor.target.service
+        value: smtp
+        action: upsert
+
+  resource/mounts:
+    attributes:
+      - key: health_monitor.target.service
+        value: mounts
+        action: upsert
+
   batch:
     send_batch_max_size: 1024
     send_batch_size: 512
@@ -343,6 +404,61 @@ otel_service_pipelines:
       - hostmetrics
     processors:
       - resource
+      - batch
+    exporters:
+      - loadbalancing
+      - debug
+
+  metrics/solr:
+    receivers:
+      - http_check/solr
+    processors:
+      - resource
+      - resource/solr
+      - batch
+    exporters:
+      - loadbalancing
+      - debug
+
+  metrics/postgres:
+    receivers:
+      - http_check/postgres
+    processors:
+      - resource
+      - resource/postgres
+      - batch
+    exporters:
+      - loadbalancing
+      - debug
+
+  metrics/redis:
+    receivers:
+      - http_check/redis
+    processors:
+      - resource
+      - resource/redis
+      - batch
+    exporters:
+      - loadbalancing
+      - debug
+
+  metrics/smtp:
+    receivers:
+      - http_check/smtp
+    processors:
+      - resource
+      - resource/smtp
+      - batch
+    exporters:
+      - loadbalancing
+      - debug
+
+  metrics/mounts:
+    receivers:
+      - http_check/mounts
+    processors:
+      - resource
+      - resource/mounts
       - batch
     exporters:
       - loadbalancing
