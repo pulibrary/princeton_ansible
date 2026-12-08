@@ -132,10 +132,35 @@ Expected: `pgcat_smoke|postgres|172.20.80.197|f`: the role, the upstream
 database behind the `pgcat_smoke` pool, lib-postgres-staging1, and the
 primary.
 
-Admin console (pool stats; password `vault_pgcat_staging_admin_password`):
+### Admin console
+
+The virtual database `pgcat` on the same endpoint, user `pgcat_admin`,
+password `vault_pgcat_staging_admin_password`. Same pattern as the smoke test:
 
 ```bash
-psql "host=lib-postgres-staging.princeton.edu port=5432 dbname=pgcat user=pgcat_admin" -c 'SHOW POOLS'
+v="$(devbox run -- ansible-vault view group_vars/nomad_pgcat/vault.yml 2>/dev/null \
+  | sed -n 's/^vault_pgcat_staging_admin_password: "\(.*\)"$/\1/p')"
+printf '%s\n' "$v" | ssh pulsys@lib-postgres-staging1.princeton.edu '
+  read -r PGPASSWORD; export PGPASSWORD
+  psql "host=lib-postgres-staging.princeton.edu port=5432 dbname=pgcat user=pgcat_admin connect_timeout=5" \
+    -X -c "SHOW POOLS" </dev/null'
+unset v
+```
+
+| Column | Meaning | Healthy |
+|---|---|---|
+| `cl_active` / `cl_idle` | app connections into PgCat | > 0 once the app has moved |
+| `cl_waiting` | clients queued because the pool is full | 0; otherwise the pool is too small and clients error after `connect_timeout` (3s) |
+| `sv_active` / `sv_idle` | connections to lib-postgres-staging1 | about equal to the client count (session mode is 1:1) |
+| `maxwait` | longest current wait, seconds | 0 |
+
+The load balancer picks one allocation per login, and each allocation keeps
+its own counters, so `SHOW POOLS` shows half the picture; run it a few times
+to see both. For both at once, read each allocation's metrics on port 9930:
+
+```bash
+nomad job status pgcat-staging   # allocations and their nodes
+curl -s http://<node>:9930/metrics | grep -E 'pgcat_pools_(cl_waiting|cl_active|sv_active)'
 ```
 
 ## Rollback
