@@ -1,4 +1,4 @@
-# psql-client
+# psql_client
 =========
 
 Connects to a remote postgres server and uses provided admin credentials to create a new database and user account for a given application. It can also manage database backups.
@@ -48,5 +48,5 @@ This role requires the `community.postgresql` collection to manage the database 
         application_db_name: my_app_db
         deploy_user: my_deploy_user
       roles:
-         - psql-client
+         - psql_client
 ```
