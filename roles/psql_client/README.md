@@ -36,6 +36,7 @@ This role requires the `community.postgresql` collection to manage the database 
 
 - `postgres_setup_enabled`: whether to run the installation, configuration, and user/db creation tasks (default: `true`)
 - `postgres_backup_enabled`: whether to run the database backup tasks (default: `true`)
+- `postgres_pg_hba_client_ip`: also add the client's IP (`/32`) to `pg_hba.conf`, not just its FQDN. A hostname entry only matches when the client IP has reverse DNS, so turn this on for hosts without a PTR record (default: `false`)
 
 ## Example Playbook
 ------------
@@ -49,4 +50,14 @@ This role requires the `community.postgresql` collection to manage the database 
         deploy_user: my_deploy_user
       roles:
          - psql_client
+```
+
+From another repository that installs princeton_ansible as a collection
+(for example cdh-ansible), use the fully qualified name:
+
+```yml
+      roles:
+        - role: pulibrary.princeton_ansible.psql_client
+          tags:
+            - postgresql
 ```
