@@ -1,0 +1,34 @@
+---
+# Shared pre_tasks for the certinext_incommon_certbot*.yml playbooks.
+#
+# Load balancer names (from inventory/all_projects/nginxplus.ini):
+#   staging    (-e runtime_env=staging, the default): adc-dev1.lib.princeton.edu, adc-dev2.lib.princeton.edu
+#   production (-e runtime_env=production):           adc-prod1.princeton.edu,     adc-prod2.princeton.edu
+# Note the production ADCs are NOT under .lib.princeton.edu.
+
+- name: Require --limit
+  ansible.builtin.assert:
+    that:
+      - ansible_limit is defined
+    fail_msg: "You must use -l or --limit."
+  run_once: true
+
+- name: Require exactly one target host
+  ansible.builtin.assert:
+    that:
+      - ansible_play_hosts_all | length == 1
+    fail_msg: >-
+      Run this playbook on exactly one ADC at a time.
+      --limit matched: {{ ansible_play_hosts_all | join(', ') }}
+  run_once: true
+
+- name: Require domain_name
+  ansible.builtin.assert:
+    that:
+      - domain_name is defined
+      - domain_name | length > 0
+      - not domain_name is search('\.princeton\.edu$')
+    fail_msg: >-
+      Provide -e domain_name=<name> without the .princeton.edu suffix
+      (e.g. geniza-qa, or lib-pve-sandbox.lib).
+  run_once: true
