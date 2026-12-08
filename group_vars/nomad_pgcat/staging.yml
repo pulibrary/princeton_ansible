@@ -10,13 +10,15 @@ pgcat_admin_password: "{{ vault_pgcat_staging_admin_password }}"
 # staging.yml postgres_leader;
 # lib-postgres-staging2 is a warm standby, not a readable replica, so it is not
 # listed. max_connections there is 400 with ~210 in use before the move.
-# Budget: sum(pool_size) x pgcat_instance_count = 144 x 2 = 288, which
-# leaves room for the apps still connecting directly (abid, qa, dedupe).
+# Budget: sum(pool_size) x pgcat_instance_count = 154 x 2 = 308. The cap
+# leaves room for abid (pool_size 4, 8 total), which still connects directly.
+# Apps that move here stop connecting directly, so the primary's total use
+# does not grow.
 pgcat_upstreams:
   primary:
     host: "lib-postgres-staging1.princeton.edu"
     port: 5432
-    max_server_connections: 300
+    max_server_connections: 320
 
 # Smoke-test pool plus one pool per staging application.
 pgcat_pools:
