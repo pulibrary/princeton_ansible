@@ -78,3 +78,14 @@
       register: archive_source_count
       changed_when: false
       failed_when: archive_source_count.stdout | int == 0
+
+    - name: Check rex is installed
+      ansible.builtin.command: rex version
+      register: common_rex_version_output
+      changed_when: false
+
+    - name: Assert rex is the Rex multiplexer, not the Perl (R)?ex
+      ansible.builtin.assert:
+        that:
+          - common_rex_version_output.stdout is search('^rex \d')
+        fail_msg: "rex version did not report the Rex multiplexer: {{ common_rex_version_output.stdout }}"

@@ -1,0 +1,117 @@
+---
+# Install the Rex terminal multiplexer (https://www.superlogical.com/rex)
+# from its upstream package repository. This mirrors what the upstream
+# installer (https://pkgs.superlogical.com/rex/install.sh) does for
+# Debian, RHEL and FreeBSD, without piping a script to sh.
+#
+# Only the package is installed. Its services stay disabled; each user can
+# run `rex server install` to get a server for their own account.
+
+- name: Common | Rex | Ensure apt keyrings directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: Common | Rex | Install Rex apt signing key
+  ansible.builtin.get_url:
+    url: "{{ common_rex_repo }}/keys/rex-archive-keyring.gpg"
+    dest: "{{ common_rex_apt_keyring }}"
+    mode: "0644"
+  when: ansible_facts['os_family'] == "Debian"
+
+# Debian/Ubuntu ship an unrelated Perl package also named rex ((R)?ex).
+# Pin rex to the Rex repository and refuse every other rex, so neither
+# apt nor unattended-upgrades swaps it for the Perl one.
+- name: Common | Rex | Pin rex to the Rex apt repository
+  ansible.builtin.copy:
+    dest: /etc/apt/preferences.d/rex
+    mode: "0644"
+    content: |
+      Package: rex
+      Pin: origin {{ common_rex_package_host }}
+      Pin-Priority: 1001
+
+      Package: rex
+      Pin: release *
+      Pin-Priority: -1
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: Common | Rex | Add Rex apt repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/rex.sources
+    mode: "0644"
+    content: |
+      Types: deb
+      URIs: {{ common_rex_repo }}/apt
+      Suites: {{ common_rex_channel }}
+      Components: main
+      Signed-By: {{ common_rex_apt_keyring }}
+  register: common_rex_apt_repo
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: Common | Rex | Install rex (Debian)
+  ansible.builtin.apt:
+    name: rex
+    state: present
+    update_cache: "{{ common_rex_apt_repo is changed }}"
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: Common | Rex | Add Rex yum repository
+  ansible.builtin.yum_repository:
+    name: rex
+    description: "Rex ({{ common_rex_channel }})"
+    baseurl: "{{ common_rex_repo }}/rpm/{{ common_rex_channel }}/$basearch"
+    enabled: true
+    gpgcheck: true
+    repo_gpgcheck: true
+    gpgkey: "{{ common_rex_repo }}/keys/rex.asc"
+  when: ansible_facts['os_family'] == "RedHat"
+
+- name: Common | Rex | Install rex (RedHat)
+  ansible.builtin.dnf:
+    name: rex
+    state: present
+  when: ansible_facts['os_family'] == "RedHat"
+
+- name: Common | Rex | Ensure pkg fingerprint directories exist
+  ansible.builtin.file:
+    path: "/usr/local/etc/pkg/fingerprints/rex/{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - trusted
+    - revoked
+  when: ansible_facts['os_family'] == "FreeBSD"
+
+# SHA-256 of {{ common_rex_repo }}/keys/hello@superlogical.com-33cd23a8.rsa.pub,
+# the key that signs the FreeBSD catalogue. Pinned here rather than fetched
+# so a swapped key on the server is refused.
+- name: Common | Rex | Trust the Rex pkg signing key
+  ansible.builtin.copy:
+    dest: /usr/local/etc/pkg/fingerprints/rex/trusted/rex
+    mode: "0644"
+    content: |
+      function: "sha256"
+      fingerprint: "{{ common_rex_freebsd_fingerprint }}"
+  when: ansible_facts['os_family'] == "FreeBSD"
+
+- name: Common | Rex | Add Rex pkg repository
+  ansible.builtin.copy:
+    dest: /usr/local/etc/pkg/repos/rex.conf
+    mode: "0644"
+    content: |
+      rex: {
+        url: "{{ common_rex_repo }}/freebsd/{{ common_rex_channel }}/${ARCH}",
+        signature_type: "fingerprints",
+        fingerprints: "/usr/local/etc/pkg/fingerprints/rex",
+        enabled: yes
+      }
+  when: ansible_facts['os_family'] == "FreeBSD"
+
+- name: Common | Rex | Install rex (FreeBSD)
+  community.general.pkgng:
+    name: rex
+    state: present
+  when: ansible_facts['os_family'] == "FreeBSD"
