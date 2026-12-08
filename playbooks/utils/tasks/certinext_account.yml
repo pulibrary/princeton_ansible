@@ -1,0 +1,78 @@
+---
+# Shared by the certinext_incommon_certbot*.yml playbooks.
+#
+# Selects the Certinext ACME account this load balancer registered,
+# using the creation_host field certbot writes to each account's meta.json.
+# Sets: certinext_account_id
+#
+# Production ADCs are named adc-prodN.princeton.edu while the host's own
+# FQDN/hostname may differ, so match on every name the host is known by.
+
+- name: Find registered Certinext ACME accounts
+  ansible.builtin.find:
+    paths: "{{ certinext_account_directory }}"
+    patterns: meta.json
+    recurse: true
+    file_type: file
+  register: certinext_account_files
+
+- name: Require Certinext account registration
+  ansible.builtin.assert:
+    that:
+      - certinext_account_files.files | length > 0
+    fail_msg: >-
+      No Certinext ACME account found under {{ certinext_account_directory }}
+      on {{ inventory_hostname }}.
+      Register an ACME account before requesting certificates.
+
+- name: Read ACME account metadata
+  ansible.builtin.slurp:
+    src: "{{ item.path }}"
+  loop: "{{ certinext_account_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: certinext_account_metadata
+  no_log: true
+
+- name: Initialize matching ACME accounts
+  ansible.builtin.set_fact:
+    certinext_matching_accounts: []
+
+- name: Identify ACME account registered on this ADC
+  ansible.builtin.set_fact:
+    certinext_matching_accounts: >-
+      {{ certinext_matching_accounts + [item.source | dirname | basename] }}
+  loop: "{{ certinext_account_metadata.results }}"
+  loop_control:
+    label: "{{ item.source }}"
+  when: >-
+    ((item.content | b64decode | from_json).creation_host | default(''))
+    in certinext_host_names
+  vars:
+    certinext_host_names: >-
+      {{
+        [inventory_hostname,
+         inventory_hostname_short,
+         ansible_facts['hostname'] | default(''),
+         ansible_facts['fqdn'] | default('')]
+        | reject('equalto', '')
+        | unique
+        | list
+      }}
+  no_log: true
+
+- name: Require exactly one matching ACME account
+  ansible.builtin.assert:
+    that:
+      - certinext_matching_accounts | length == 1
+    fail_msg: >-
+      Expected exactly one Certinext ACME account registered
+      on {{ inventory_hostname }}.
+      Found {{ certinext_matching_accounts | length }}.
+      Inspect {{ certinext_account_directory }} before proceeding.
+    success_msg: >-
+      Found exactly one host-specific Certinext ACME account.
+
+- name: Record selected ACME account
+  ansible.builtin.set_fact:
+    certinext_account_id: "{{ certinext_matching_accounts[0] }}"

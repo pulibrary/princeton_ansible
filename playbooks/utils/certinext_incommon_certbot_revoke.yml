@@ -6,12 +6,21 @@
 # valid options for 'cert_reason' are:
 # cessationOfOperation, keyCompromise, and superseded
 # most use cases will be 'superseded'
-# for example `ansible-playbook -e domain_name=orcid-staging --limit adc-dev2.princeton.edu playbooks/utils/certinext_incommon_certbot_revoke.yml -e cert_reason=superseded`
-# to run in production, you must add '-e runtime_env=production'
-# example: ansible-playbook playbooks/utils/certinext_incommon_certbot_revoke.yml -e runtime_env=production -e domain_name=historicperiodicals --limit adc-prod1.princeton.edu -e cert_reason=cessationOfOperation
+#
+# Staging (default):
+# ansible-playbook playbooks/utils/certinext_incommon_certbot_revoke.yml \
+#   -e domain_name=orcid-staging -e cert_reason=superseded \
+#   --limit adc-dev2.lib.princeton.edu
+#
+# Production (production ADCs are adc-prodN.princeton.edu, no .lib):
+# ansible-playbook playbooks/utils/certinext_incommon_certbot_revoke.yml \
+#   -e runtime_env=production \
+#   -e domain_name=historicperiodicals -e cert_reason=cessationOfOperation \
+#   --limit adc-prod1.princeton.edu
+#
 # Run the playbook on the inactive load balancer first
 # if the 'nginx -t' check fails, we probably didn't delete an obsolete config file
-# run 'playbooks/nginx.yml' (or nginx_staging.yml) following the comments for removing obsolete config
+# run 'playbooks/nginxplus.yml' following the comments for removing obsolete config
 
 - name: revoke incommon certinext acme for {{ domain_name }}
   hosts: nginxplus_{{ runtime_env | default('staging') }}
@@ -21,31 +30,61 @@
     - ../../group_vars/all/vault.yml
     - ../../group_vars/all/vars.yml
 
+  vars:
+    certinext_acme_directory: https://acme-us.certinext.io/v1/directory
+    certinext_account_directory: /etc/letsencrypt/accounts/acme-us.certinext.io/v1/directory
+
   pre_tasks:
-  - name: stop playbook if you didn't use --limit
-    ansible.builtin.fail:
-      msg: "you must use -l or --limit"
-    when: ansible_limit is not defined
-    run_once: true
+    - name: Run Certinext preflight checks
+      ansible.builtin.include_tasks: tasks/certinext_preflight.yml
+
+    - name: Require a valid revocation reason
+      ansible.builtin.assert:
+        that:
+          - cert_reason is defined
+          - cert_reason in ['cessationOfOperation', 'keyCompromise', 'superseded']
+        fail_msg: >-
+          Provide -e cert_reason=<cessationOfOperation|keyCompromise|superseded>.
+      run_once: true
 
   tasks:
     - name: install certbot software
       ansible.builtin.apt:
-        name: "{{ item }}"
+        name:
+          - certbot
         state: present
-      loop:
-        - certbot
+
+    - name: Select this ADC's Certinext ACME account
+      ansible.builtin.include_tasks: tasks/certinext_account.yml
 
     - name: revoke acme certificates for {{ domain_name }}
-      ansible.builtin.command: /usr/bin/certbot revoke --standalone --non-interactive --agree-tos --email lsupport@princeton.edu --server https://acme-us.certinext.io/v1/directory --eab-kid {{ vault_certinext_acme_eab_kid }} --eab-hmac-key {{ vault_certinext_acme_eab_hmac_key }} --domain {{ domain_name }}.princeton.edu --cert-path /etc/letsencrypt/live/{{ domain_name }}/cert.pem --reason {{ cert_reason }}
-      become_user: root
-      become: true
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/certbot
+          - revoke
+          - --non-interactive
+          - --agree-tos
+          - --email
+          - lsupport@princeton.edu
+          - --server
+          - "{{ certinext_acme_directory }}"
+          - --account
+          - "{{ certinext_account_id }}"
+          - --eab-kid
+          - "{{ vault_certinext_acme_eab_kid }}"
+          - --eab-hmac-key
+          - "{{ vault_certinext_acme_eab_hmac_key }}"
+          - --cert-path
+          - "/etc/letsencrypt/live/{{ domain_name }}/cert.pem"
+          - --reason
+          - "{{ cert_reason }}"
+      no_log: true
 
     - name: check nginx config, alert if it fails
       block:
         - name: make sure nginx configs are valid
-          command: /usr/sbin/nginx -t
-          become: true
+          ansible.builtin.command: /usr/sbin/nginx -t
+          changed_when: false
       rescue:
         - name: issue warning if nginx -t fails
           ansible.builtin.debug:
