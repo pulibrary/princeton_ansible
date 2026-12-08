@@ -156,12 +156,19 @@ unset v
 
 The load balancer picks one allocation per login, and each allocation keeps
 its own counters, so `SHOW POOLS` shows half the picture; run it a few times
-to see both. For both at once, read each allocation's metrics on port 9930:
+to see both. For both at once, read each allocation's metrics on port 9930
+(reachable from lib-postgres-staging1; no password needed):
 
 ```bash
-nomad job status pgcat-staging   # allocations and their nodes
-curl -s http://<node>:9930/metrics | grep -E 'pgcat_pools_(cl_waiting|cl_active|sv_active)'
+ssh pulsys@lib-postgres-staging1.princeton.edu '
+  for h in nomad-client-staging1 nomad-client-staging3; do
+    echo "== $h"; curl -s http://$h.lib.princeton.edu:9930/metrics | grep -E "pgcat_pools_(cl_waiting|cl_active|sv_active)"
+  done'
 ```
+
+The hosts are where the allocations ran in December 2026. If one stops
+answering, Nomad has moved it: find the current nodes with
+`nomad job status pgcat-staging`.
 
 ## Rollback
 
