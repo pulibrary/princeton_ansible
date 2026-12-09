@@ -9,6 +9,7 @@
 #
 #   ansible-playbook playbooks/utils/proxmox_updates.yml \
 #     -e runtime_env=sandbox -e proxmox_ssh_user=<user>
+# proxmox_user is also accepted; proxmox_ssh_user takes precedence.
 #
 # Nodes are not rebooted unless you pass '-e proxmox_reboot=true'. Rebooting a
 # node stops (or, under HA, migrates) the guests running on it, so plan
@@ -20,7 +21,7 @@
 
 - name: Update the Proxmox node packages
   hosts: "proxmox_servers_{{ runtime_env | default('staging') }}"
-  remote_user: "{{ proxmox_ssh_user | default(lookup('ansible.builtin.env', 'USER')) }}"
+  remote_user: "{{ proxmox_ssh_user | default(proxmox_user | default(lookup('ansible.builtin.env', 'USER'))) }}"
   serial: 1
   become: true
   vars_files:

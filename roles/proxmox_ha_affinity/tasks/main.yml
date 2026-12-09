@@ -1,0 +1,59 @@
+---
+- name: Validate HA affinity configuration
+  ansible.builtin.assert:
+    that:
+      - proxmox_ha_affinity_runner in groups['proxmox_servers']
+      - proxmox_ha_affinity_rule | length > 0
+      - proxmox_ha_affinity_excluded_node | length > 0
+  when: proxmox_ha_affinity_enabled | bool
+
+- name: Install HA affinity scheduler dependencies
+  ansible.builtin.apt:
+    name: [cron, python3, util-linux]
+    state: present
+  when:
+    - proxmox_ha_affinity_enabled | bool
+    - inventory_hostname == proxmox_ha_affinity_runner
+
+- name: Install HA affinity synchronization script
+  ansible.builtin.copy:
+    src: sync-proxmox-ha-affinity.py
+    dest: /usr/local/sbin/sync-proxmox-ha-affinity
+    owner: root
+    group: root
+    mode: "0750"
+  when:
+    - proxmox_ha_affinity_enabled | bool
+    - inventory_hostname == proxmox_ha_affinity_runner
+
+- name: Schedule HA affinity synchronization on the designated node
+  ansible.builtin.cron:
+    name: Synchronize Proxmox HA node affinity
+    cron_file: proxmox-ha-affinity
+    user: root
+    minute: "{{ proxmox_ha_affinity_minute }}"
+    job: >-
+      /usr/bin/flock -n /run/lock/proxmox-ha-affinity.lock
+      /usr/local/sbin/sync-proxmox-ha-affinity
+      --rule {{ proxmox_ha_affinity_rule | quote }}
+      --excluded-node {{ proxmox_ha_affinity_excluded_node | quote }}
+      --exclude-vmids {{ proxmox_ha_affinity_excluded_vmids | map('string') | map('quote') | join(' ') }}
+    state: present
+  when:
+    - proxmox_ha_affinity_enabled | bool
+    - inventory_hostname == proxmox_ha_affinity_runner
+
+- name: Remove HA affinity schedule from inactive nodes
+  ansible.builtin.file:
+    path: /etc/cron.d/proxmox-ha-affinity
+    state: absent
+  when: not (proxmox_ha_affinity_enabled | bool) or inventory_hostname != proxmox_ha_affinity_runner
+
+- name: Start the cron service
+  ansible.builtin.service:
+    name: cron
+    enabled: true
+    state: started
+  when:
+    - proxmox_ha_affinity_enabled | bool
+    - inventory_hostname == proxmox_ha_affinity_runner

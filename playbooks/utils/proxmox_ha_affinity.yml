@@ -1,0 +1,15 @@
+---
+- name: Configure the Proxmox HA affinity cron job
+  hosts: proxmox_servers_{{ runtime_env | default('staging') }}
+  remote_user: "{{ proxmox_ssh_user | default(proxmox_user | default('bootstrap')) }}"
+  become: true
+  pre_tasks:
+    - name: Load environment overrides when present
+      ansible.builtin.include_vars: "{{ item }}"
+      with_first_found:
+        - files:
+            - "../../group_vars/proxmox/{{ runtime_env | default('staging') }}.yml"
+          skip: true
+  roles:
+    # Scope role lookup to this nested playbook without changing global precedence.
+    - role: ../../roles/proxmox_ha_affinity  # noqa: role-name[path]
