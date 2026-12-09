@@ -1,6 +1,7 @@
 ---
 # by default this playbook runs in the staging environment
 # to run in the sandbox, pass '-e runtime_env=sandbox'
+# proxmox_user is an alias for proxmox_ssh_user; proxmox_ssh_user takes precedence.
 #
 # A fresh node has no bootstrap account yet, so the first run connects as
 # root with its password:
@@ -46,7 +47,7 @@
 
 - name: proxmox add users to host
   hosts: proxmox_servers_{{ runtime_env | default('staging') }}
-  remote_user: "{{ proxmox_ssh_user | default('bootstrap') }}"
+  remote_user: "{{ proxmox_ssh_user | default(proxmox_user | default('bootstrap')) }}"
   become: true
   vars_files:
     - ../group_vars/proxmox/common.yml
@@ -56,6 +57,7 @@
     # Environment overrides and secrets are optional, so the playbook still
     # runs on a checkout where neither file exists yet.
     - name: Load environment overrides when present
+      tags: [proxmox_ha_affinity]
       ansible.builtin.include_vars: "{{ item }}"
       with_first_found:
         - files:
@@ -173,3 +175,5 @@
     - role: veeam_proxmox
     - role: flyline
     - role: common
+    - role: proxmox_ha_affinity
+      tags: [proxmox_ha_affinity]
