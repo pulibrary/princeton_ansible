@@ -13,14 +13,18 @@ http:
       entrypoints:
         - http
 
+    # There's a bunch of rules - higher priority wins when there's two competing
+    # rules.
     # Skip the bot wall on ajax requests.
     skip-bot-wall:
       rule: "Header(`Sec-Fetch-Dest`, `empty`)"
+      priority: 200
       parentRefs:
         - protected-sites
 
     apply-bot-wall:
       rule: "!Header(`Sec-Fetch-Dest`, `empty`) && !Header(`X-Forwarded-Host`, `dpul-staging.princeton.edu`)"
+      priority: 100
       middlewares:
         - captcha-protect
       parentRefs:
@@ -28,6 +32,7 @@ http:
 
     apply-bot-wall-dpul:
       rule: "!Header(`Sec-Fetch-Dest`, `empty`) && Header(`X-Forwarded-Host`, `dpul-staging.princeton.edu`)"
+      priority: 100
       middlewares:
         - captcha-protect-dpul
       parentRefs:
@@ -59,9 +64,11 @@ http:
         - skip-bot-wall
 
     # Figgy - apply the bot wall for PDFs, but NOT manifests!
+    # Priority is set highest, otherwise the apply-bot-wall above immediately
     figgy-staging-manifests:
       service: figgy-staging
       rule: "Header(`X-Forwarded-Host`, `figgy-staging.princeton.edu`) && PathRegexp(`/manifest$`)"
+      priority: 300
       parentRefs:
         - protected-sites
 
@@ -69,6 +76,7 @@ http:
     figgy-staging-pdfs:
       service: figgy-staging-downloads
       rule: "Header(`X-Forwarded-Host`, `figgy-staging.princeton.edu`) && PathRegexp(`/pdf$`)"
+      priority: 200
       middlewares:
         - append-catalog-regex
       parentRefs:
@@ -79,6 +87,7 @@ http:
     figgy-staging-downloads:
       service: figgy-staging-downloads
       rule: "Header(`X-Forwarded-Host`, `figgy-staging.princeton.edu`) && PathRegexp(`^/downloads/.*/file/.*`)"
+      priority: 200
       middlewares:
         - append-catalog-regex
       parentRefs:
@@ -88,6 +97,7 @@ http:
     figgy-staging:
       service: figgy-staging
       rule: "Header(`X-Forwarded-Host`, `figgy-staging.princeton.edu`)"
+      priority: 100
       middlewares:
         - append-catalog-regex
       parentRefs:
