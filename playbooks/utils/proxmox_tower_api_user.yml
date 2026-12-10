@@ -1,0 +1,270 @@
+---
+# Creates the Proxmox API user and token that Ansible Tower uses to run
+# create_proxmox_vm.yml, and checks that they can do everything that playbook
+# does: look up, clone and configure VMs, allocate disk on storage and
+# attach NICs to the bridge.
+#
+# by default this playbook runs against proxmox_servers_staging
+# to run against another environment, pass '-e runtime_env=<env>'
+#
+# Logging in needs a step-ca SSH certificate (password logins and --ask-pass
+# are refused); see proxmox_ssh_preflight.yml for the steps to run first.
+#
+#   ansible-playbook playbooks/utils/proxmox_tower_api_user.yml \
+#     -e runtime_env=sandbox -e proxmox_ssh_user=<user>
+#
+# Users, permissions and tokens live in /etc/pve, which the cluster shares, so
+# the nodes are visited one at a time and anything already in place (including
+# a user or token created by hand in the web UI) is left alone.
+#
+# The token secret is shown only once, when the token is created. It is
+# written to proxmox_tower_token_dir on your workstation, mode 0600, as the
+# variables create_proxmox_vm.yml expects from Tower. Copy them into the Tower
+# credential for that environment, then delete the file. If the token already
+# exists its secret cannot be read back; remove the token in the web UI and run
+# the playbook again to get a new one.
+- name: Preflight checks for Proxmox certificate login
+  ansible.builtin.import_playbook: proxmox_ssh_preflight.yml
+  tags:
+    - always
+
+- name: Create the Proxmox API user and token for Ansible Tower
+  hosts: "proxmox_servers_{{ runtime_env | default('staging') }}"
+  remote_user: "{{ proxmox_ssh_user | default(lookup('ansible.builtin.env', 'USER')) }}"
+  serial: 1
+  become: true
+  gather_facts: false
+  vars:
+    proxmox_tower_user: ansible
+    proxmox_tower_realm: pve
+    proxmox_tower_userid: "{{ proxmox_tower_user }}@{{ proxmox_tower_realm }}"
+    proxmox_tower_comment: Ansible Tower VM provisioning
+    proxmox_tower_token_id: tower
+    proxmox_tower_acl_path: /
+    proxmox_tower_roles:
+      - PVEVMAdmin
+      - PVEDatastoreUser
+      - PVESDNUser
+    # The API address Tower uses, which is the cluster name rather than the
+    # node this play happens to run on.
+    proxmox_tower_api_hosts:
+      sandbox: pve-sandbox.lib.princeton.edu
+      staging: pve-staging.lib.princeton.edu
+    proxmox_tower_api_host: "{{ proxmox_tower_api_hosts[runtime_env | default('staging')] }}"
+    proxmox_tower_validate_certs: true
+    # The bridge create_proxmox_vm.yml attaches NICs to (proxmox_vm_bridge).
+    proxmox_tower_bridge: libnetpvt
+    # Privileges create_proxmox_vm.yml uses, by the path Proxmox checks them on.
+    # A list rather than a dict keyed by path, because Ansible does not
+    # template dict keys and the bridge path needs to be templated.
+    proxmox_tower_required_privs:
+      - path: /vms
+        privs:
+          - VM.Audit
+          - VM.Allocate
+          - VM.Clone
+          - VM.Config.CPU
+          - VM.Config.Memory
+          - VM.Config.Options
+          - VM.Config.Cloudinit
+          - VM.Config.Network
+          - VM.Config.Disk
+      - path: /storage
+        privs:
+          - Datastore.Audit
+          - Datastore.AllocateSpace
+      - path: "/sdn/zones/localnetwork/{{ proxmox_tower_bridge }}"
+        privs:
+          - SDN.Use
+    proxmox_tower_token_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/proxmox_tower_tokens"
+
+  tasks:
+    - name: Proxmox | read the existing users
+      ansible.builtin.command:
+        argv: [pveum, user, list, --output-format, json]
+      register: proxmox_tower_users
+      changed_when: false
+
+    - name: Proxmox | create the Tower API user
+      ansible.builtin.command:
+        argv:
+          - pveum
+          - user
+          - add
+          - "{{ proxmox_tower_userid }}"
+          - --comment
+          - "{{ proxmox_tower_comment }}"
+      register: proxmox_tower_new_user
+      when: >-
+        proxmox_tower_userid not in
+        (proxmox_tower_users.stdout | from_json | map(attribute='userid'))
+      changed_when: true
+
+    - name: Proxmox | require the existing user to be enabled
+      ansible.builtin.assert:
+        that:
+          - >-
+            (proxmox_tower_users.stdout | from_json
+              | selectattr('userid', 'equalto', proxmox_tower_userid)
+              | map(attribute='enable') | first | default(1) | int) == 1
+        fail_msg: >-
+          {{ proxmox_tower_userid }} exists but is disabled, so its token cannot
+          log in. Enable it under Datacenter, Permissions, Users.
+      when: proxmox_tower_new_user is skipped
+
+    - name: Proxmox | read the existing permissions
+      ansible.builtin.command:
+        argv: [pveum, acl, list, --output-format, json]
+      register: proxmox_tower_acl
+      changed_when: false
+
+    - name: Proxmox | grant the roles Tower needs
+      ansible.builtin.command:
+        argv:
+          - pveum
+          - acl
+          - modify
+          - "{{ proxmox_tower_acl_path }}"
+          - --users
+          - "{{ proxmox_tower_userid }}"
+          - --roles
+          - "{{ item }}"
+          - --propagate
+          - "1"
+      loop: "{{ proxmox_tower_roles }}"
+      when: >-
+        (proxmox_tower_acl.stdout | from_json
+          | selectattr('path', 'equalto', proxmox_tower_acl_path)
+          | selectattr('ugid', 'equalto', proxmox_tower_userid)
+          | selectattr('roleid', 'equalto', item)
+          | list | length) == 0
+      changed_when: true
+
+    - name: Proxmox | read the user's existing tokens
+      ansible.builtin.command:
+        argv:
+          - pveum
+          - user
+          - token
+          - list
+          - "{{ proxmox_tower_userid }}"
+          - --output-format
+          - json
+      register: proxmox_tower_tokens
+      changed_when: false
+
+    - name: Proxmox | record the existing token
+      ansible.builtin.set_fact:
+        proxmox_tower_existing_token: >-
+          {{ proxmox_tower_tokens.stdout | from_json
+             | selectattr('tokenid', 'equalto', proxmox_tower_token_id)
+             | first | default({}) }}
+
+    # With privilege separation on, the token gets only the permissions granted
+    # to the token itself, none of the user's, so every API call Tower makes
+    # would be refused.
+    - name: Proxmox | require the existing token to share the user's permissions
+      ansible.builtin.assert:
+        that:
+          - proxmox_tower_existing_token.privsep | default(0) | int == 0
+        fail_msg: >-
+          {{ proxmox_tower_userid }}!{{ proxmox_tower_token_id }} has privilege
+          separation turned on, so it has none of the user's permissions.
+          Delete it under Datacenter, Permissions, API Tokens and run this
+          playbook again to create it without privilege separation.
+      when: proxmox_tower_existing_token | length > 0
+
+    - name: Proxmox | create the Tower API token
+      ansible.builtin.command:
+        argv:
+          - pveum
+          - user
+          - token
+          - add
+          - "{{ proxmox_tower_userid }}"
+          - "{{ proxmox_tower_token_id }}"
+          - --privsep
+          - "0"
+          - --comment
+          - "{{ proxmox_tower_comment }}"
+          - --output-format
+          - json
+      register: proxmox_tower_new_token
+      when: proxmox_tower_existing_token | length == 0
+      changed_when: true
+      no_log: true
+
+    - name: Proxmox | save the Tower credential on the workstation
+      when: proxmox_tower_new_token is changed
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Proxmox | create the token directory
+          ansible.builtin.file:
+            path: "{{ proxmox_tower_token_dir }}"
+            state: directory
+            mode: "0700"
+
+        - name: Proxmox | write the Tower credential variables
+          ansible.builtin.copy:
+            dest: "{{ proxmox_tower_token_dir }}/{{ runtime_env | default('staging') }}_{{ inventory_hostname }}.yml"
+            mode: "0600"
+            content: |
+              proxmox_api_host: {{ proxmox_tower_api_host }}
+              proxmox_api_user: {{ proxmox_tower_userid }}
+              proxmox_api_token_id: {{ proxmox_tower_token_id }}
+              proxmox_api_token_secret: {{ (proxmox_tower_new_token.stdout | from_json).value }}
+              proxmox_validate_certs: {{ proxmox_tower_validate_certs | bool | lower }}
+          no_log: true
+
+        - name: Proxmox | say where the credential is
+          ansible.builtin.debug:
+            msg: >-
+              The Tower credential for {{ proxmox_tower_userid }}!{{ proxmox_tower_token_id }}
+              is in {{ proxmox_tower_token_dir }}. Copy it into Tower, then
+              delete the file.
+
+    - name: Proxmox | read the user's effective permissions
+      ansible.builtin.command:
+        argv:
+          - pveum
+          - user
+          - permissions
+          - "{{ proxmox_tower_userid }}"
+          - --path
+          - "{{ item.path }}"
+          - --output-format
+          - json
+      loop: "{{ proxmox_tower_required_privs }}"
+      loop_control:
+        label: "{{ item.path }}"
+      register: proxmox_tower_effective_privs
+      changed_when: false
+
+    - name: Proxmox | require every privilege create_proxmox_vm.yml uses
+      ansible.builtin.assert:
+        that:
+          - proxmox_tower_missing_privs | length == 0
+        fail_msg: >-
+          {{ proxmox_tower_userid }} is missing {{ proxmox_tower_missing_privs | join(', ') }}
+          on {{ item.item.path }}. Grant a role that includes them on that path
+          or one above it, with Propagate on.
+        quiet: true
+      loop: "{{ proxmox_tower_effective_privs.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+      # pveum maps each privilege the user holds on the path to its propagate
+      # flag, so a privilege counts as held whatever its value.
+      vars:
+        proxmox_tower_missing_privs: >-
+          {{ item.item.privs
+             | difference((item.stdout | from_json)[item.item.path] | default({}) | list) }}
+
+    - name: Proxmox | report a token that already existed
+      ansible.builtin.debug:
+        msg: >-
+          {{ proxmox_tower_userid }}!{{ proxmox_tower_token_id }} already exists
+          and has the permissions create_proxmox_vm.yml needs, so no secret was
+          written. If you no longer have the secret, delete the token in the
+          web UI and run this playbook again.
+      when: proxmox_tower_new_token is skipped

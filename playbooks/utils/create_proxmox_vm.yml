@@ -6,24 +6,53 @@
   connection: local
   gather_facts: false
 
-  collections:
-    - community.proxmox
-
   vars:
 
     # Required deployment variables. Supply these with -e or a vars file.
-    # proxmox_template_vmid: 1002
-    # proxmox_vm_vmid: 1200
+    # proxmox_template_vmid: 9002
+    # proxmox_vm_group: Sandboxes
     # proxmox_vm_name: sandbox-example1
+    # proxmox_vm_vmid defaults to the VM already named proxmox_vm_name in the
+    # group's range, or else the range's first free VMID.
+    # proxmox_vm_vmid: 8200
 
-    # PUL Proxmox cluster defaults.
-    proxmox_target_node: lib-pxserv01a
-    proxmox_target_storage: Lib-Storage-VMs
-    proxmox_vm_bridge: vmbr0
+    # VMID ranges. Each group owns its base through base + 999. The keys are
+    # the choices for the proxmox_vm_group survey question in Tower.
+    proxmox_vmid_ranges:
+      OPS: 1000
+      Shared: 2000
+      Windows: 3000
+      CDH: 4000
+      DACS: 5000
+      DLS: 6000
+      RDSS: 7000
+      Sandboxes: 8000
+      Templates: 9000
+    proxmox_vmid_range_size: 1000
+
+    # proxmox_target_node defaults to the source VM's node.
+    # proxmox_target_storage defaults to the cluster's shared LVM storage
+    # below, so the VM can move between nodes, or for a cluster not listed to
+    # the storage holding the source's proxmox_vm_disk. Set either in Tower to
+    # place the clone elsewhere.
+    proxmox_default_storages:
+      pve-sandbox.lib.princeton.edu: hp3par-lvm01
+      pve-staging.lib.princeton.edu: pve-stg-vol_01
+    proxmox_vm_bridge: libnetpvt
 
     # Clone options.
     proxmox_clone_full: true
     proxmox_clone_format: qcow2
+    # Block storages hold raw volumes only, so clones onto them use raw
+    # whatever proxmox_clone_format says. The exception is LVM storage with
+    # snapshot-as-volume-chain enabled (PVE 9+), which holds qcow2 volumes.
+    proxmox_raw_only_storage_types:
+      - lvm
+      - lvmthin
+      - zfspool
+      - rbd
+      - iscsi
+      - iscsidirect
     proxmox_clone_timeout: 1800
 
     # VM hardware.
@@ -60,7 +89,8 @@
     proxmox_vm_disk: scsi0
     proxmox_vm_disk_size: null
 
-    proxmox_vm_start: true
+    # The VM is left powered off: the network hands out fixed DHCP leases, so
+    # the new MAC address in the summary has to be registered before it boots.
 
   module_defaults:
     group/community.proxmox.proxmox:
@@ -76,18 +106,66 @@
       ansible.builtin.assert:
         that:
           - proxmox_template_vmid is defined
-          - proxmox_vm_vmid is defined
+          - proxmox_vm_group | default('') in proxmox_vmid_ranges
           - proxmox_vm_name is defined
           - proxmox_vm_name | length > 0
-          - proxmox_template_vmid | int != proxmox_vm_vmid | int
           - proxmox_api_host | length > 0
           - proxmox_api_user | length > 0
           - proxmox_api_token_id | length > 0
           - proxmox_api_token_secret | length > 0
         fail_msg: >-
-          Set proxmox_template_vmid, proxmox_vm_vmid, and proxmox_vm_name.
-          Export PROXMOX_USER, PROXMOX_TOKEN_ID, and
-          PROXMOX_TOKEN_SECRET before running the playbook.
+          Set proxmox_template_vmid and proxmox_vm_name, and set
+          proxmox_vm_group to one of
+          {{ proxmox_vmid_ranges.keys() | join(', ') }}.
+          proxmox_api_host, proxmox_api_user, proxmox_api_token_id, and
+          proxmox_api_token_secret come from the Tower credential for this
+          environment; proxmox_tower_api_user.yml creates the token.
+
+    - name: Work out the group's VMID range
+      ansible.builtin.set_fact:
+        proxmox_vmid_min: "{{ proxmox_vmid_ranges[proxmox_vm_group] | int }}"
+        proxmox_vmid_max: >-
+          {{ proxmox_vmid_ranges[proxmox_vm_group] | int
+             + proxmox_vmid_range_size | int - 1 }}
+
+    # A blank Tower survey answer arrives as an empty string or not at all.
+    # VMs and containers share one VMID space, so look at both.
+    - name: List every VMID in the cluster
+      community.proxmox.proxmox_vm_info:
+        type: all
+      register: proxmox_all_vms_lookup
+      when: proxmox_vm_vmid | default('') | string | length == 0
+
+    # Defaults are stored under create_* names: Tower sends a blank survey
+    # answer as an empty extra var, which would outrank set_fact.
+    - name: Reuse the VM's VMID or take the first free one in the range
+      ansible.builtin.set_fact:
+        create_vmid: >-
+          {{ proxmox_vm_vmid if proxmox_vm_vmid | default('') | string | length > 0
+             else ((proxmox_all_vms_lookup.proxmox_vms
+              | selectattr('name', 'equalto', proxmox_vm_name)
+              | map(attribute='vmid') | map('int')
+              | select('ge', proxmox_vmid_min | int)
+              | select('le', proxmox_vmid_max | int)
+              | list)
+             | default(range(proxmox_vmid_min | int, proxmox_vmid_max | int + 1)
+                       | reject('in', proxmox_all_vms_lookup.proxmox_vms
+                                      | map(attribute='vmid') | map('int')
+                                      | list)
+                       | list, true)
+             | first | default('')) }}
+
+    - name: Verify the VMID is in the group's range
+      ansible.builtin.assert:
+        that:
+          - create_vmid | string | length > 0
+          - create_vmid | int >= proxmox_vmid_min | int
+          - create_vmid | int <= proxmox_vmid_max | int
+          - proxmox_template_vmid | int != create_vmid | int
+        fail_msg: >-
+          VMID '{{ create_vmid }}' is not usable for {{ proxmox_vm_group }},
+          which owns {{ proxmox_vmid_min }}-{{ proxmox_vmid_max }}, or that
+          range is full.
 
     - name: Look up the source template or stopped source VM
       community.proxmox.proxmox_vm_info:
@@ -112,9 +190,20 @@
       ansible.builtin.set_fact:
         proxmox_source_vm: "{{ proxmox_source_lookup.proxmox_vms[0] }}"
 
+    # The disk is configured as "<storage>:<volume>,<options>".
+    - name: Default the target node and storage to the source VM's
+      ansible.builtin.set_fact:
+        create_target_node: >-
+          {{ proxmox_target_node | default(proxmox_source_vm.node, true) }}
+        create_target_storage: >-
+          {{ proxmox_target_storage
+             | default(proxmox_default_storages[proxmox_api_host], true)
+             | default((proxmox_source_vm.config[proxmox_vm_disk]
+                        | default('')).split(':') | first, true) }}
+
     - name: Look up the requested target VMID
       community.proxmox.proxmox_vm_info:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         type: qemu
         config: current
       register: proxmox_target_id_lookup
@@ -139,33 +228,68 @@
             (proxmox_target_name_lookup.proxmox_vms | length == 0)
             or
             (proxmox_target_name_lookup.proxmox_vms[0].vmid | int
-             == proxmox_vm_vmid | int)
+             == create_vmid | int)
         fail_msg: >-
           The requested VMID or VM name is already assigned to a different VM.
           Choose a unique proxmox_vm_vmid and proxmox_vm_name.
+
+    # Lists every storage rather than asking for one by name: the list needs
+    # only Datastore.Audit, reading a single storage needs Datastore.Allocate.
+    - name: Look up the target storage
+      community.proxmox.proxmox_storage_info:
+      register: proxmox_storage_lookup
+
+    - name: Verify the target storage exists
+      ansible.builtin.assert:
+        that:
+          - create_target_storage in
+            (proxmox_storage_lookup.proxmox_storages | map(attribute='storage'))
+        fail_msg: >-
+          Storage '{{ create_target_storage }}' was not found, or the source
+          VM has no {{ proxmox_vm_disk }} disk to take it from. Set
+          proxmox_target_storage to one of
+          {{ proxmox_storage_lookup.proxmox_storages | map(attribute='storage') | join(', ') }}.
+
+    - name: Choose the clone disk format for the target storage
+      vars:
+        create_target_storage_config: >-
+          {{ proxmox_storage_lookup.proxmox_storages
+             | selectattr('storage', 'equalto', create_target_storage)
+             | first }}
+        create_target_storage_holds_qcow2: >-
+          {{ create_target_storage_config.type
+               not in proxmox_raw_only_storage_types
+             or (create_target_storage_config.type == 'lvm'
+                 and (create_target_storage_config['snapshot-as-volume-chain']
+                      | default(0) | int) == 1) }}
+      ansible.builtin.set_fact:
+        proxmox_clone_disk_format: >-
+          {{ proxmox_clone_format
+             if create_target_storage_holds_qcow2 | bool
+             else 'raw' }}
 
     - name: Clone the source into a full VM copy
       community.proxmox.proxmox_kvm:
         clone: "{{ proxmox_source_vm.name }}"
         vmid: "{{ proxmox_template_vmid | int }}"
-        newid: "{{ proxmox_vm_vmid | int }}"
+        newid: "{{ create_vmid | int }}"
         name: "{{ proxmox_vm_name }}"
         node: "{{ proxmox_source_vm.node }}"
         target: >-
-          {{ proxmox_target_node
-             if proxmox_target_node != proxmox_source_vm.node
+          {{ create_target_node
+             if create_target_node != proxmox_source_vm.node
              else omit }}
-        storage: "{{ proxmox_target_storage }}"
+        storage: "{{ create_target_storage }}"
         full: "{{ proxmox_clone_full }}"
         format: >-
-          {{ proxmox_clone_format if proxmox_clone_full else 'unspecified' }}
+          {{ proxmox_clone_disk_format if proxmox_clone_full else 'unspecified' }}
         timeout: "{{ proxmox_clone_timeout }}"
       when: proxmox_target_id_lookup.proxmox_vms | length == 0
       register: proxmox_clone_result
 
     - name: Read the cloned or existing target VM
       community.proxmox.proxmox_vm_info:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         type: qemu
         config: current
       register: proxmox_target_lookup
@@ -179,7 +303,7 @@
 
     - name: Configure VM hardware and metadata
       community.proxmox.proxmox_kvm:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         name: "{{ proxmox_vm_name }}"
         node: "{{ proxmox_target_vm.node }}"
         cores: "{{ proxmox_vm_cores | int }}"
@@ -195,7 +319,7 @@
 
     - name: Configure cloud-init values
       community.proxmox.proxmox_kvm:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         name: "{{ proxmox_vm_name }}"
         node: "{{ proxmox_target_vm.node }}"
         ciuser: "{{ proxmox_vm_ciuser }}"
@@ -219,7 +343,7 @@
 
     - name: Configure the primary NIC without changing its MAC address
       community.proxmox.proxmox_nic:
-        vmid: "{{ proxmox_vm_vmid | int }}"
+        vmid: "{{ create_vmid | int }}"
         name: "{{ proxmox_vm_name }}"
         interface: "{{ proxmox_vm_nic }}"
         bridge: "{{ proxmox_vm_bridge }}"
@@ -232,36 +356,72 @@
         state: present
       when: proxmox_configure_nic | bool
 
-    - name: Grow the root disk when a larger size was requested
-      community.proxmox.proxmox_disk:
-        vmid: "{{ proxmox_vm_vmid | int }}"
-        disk: "{{ proxmox_vm_disk }}"
-        size: "{{ proxmox_vm_disk_size }}"
-        state: resized
+    # A size without a leading + is the size the disk should end up, and
+    # Proxmox refuses one smaller than the disk, such as a survey default
+    # below the template's size. Only resize when it would grow the disk.
+    - name: Work out whether the requested disk size grows the disk
+      ansible.builtin.set_fact:
+        create_disk_current_bytes: >-
+          {{ (proxmox_target_vm.config[proxmox_vm_disk] | default('')
+              | regex_search('size=([0-9.]+[KMGT]?)', '\1') | default([], true)
+              | first | default('0')) | human_to_bytes }}
+        create_disk_grows: >-
+          {{ (proxmox_vm_disk_size | string).startswith('+')
+             or ((proxmox_vm_disk_size | string) | human_to_bytes | int)
+                > ((proxmox_target_vm.config[proxmox_vm_disk] | default('')
+                    | regex_search('size=([0-9.]+[KMGT]?)', '\1')
+                    | default([], true) | first | default('0'))
+                   | human_to_bytes | int) }}
       when:
         - proxmox_vm_disk_size is not none
         - proxmox_vm_disk_size | string | length > 0
 
-    - name: Start the VM
-      community.proxmox.proxmox_kvm:
-        vmid: "{{ proxmox_vm_vmid | int }}"
-        state: started
-        timeout: 300
-      when: proxmox_vm_start | bool
+    - name: Note a requested disk size that would not grow the disk
+      ansible.builtin.debug:
+        msg: >-
+          {{ proxmox_vm_disk }} is already
+          {{ create_disk_current_bytes | int | human_readable }}, so the
+          requested size {{ proxmox_vm_disk_size }} was skipped. Proxmox
+          cannot shrink disks; ask for a larger size or +<n>G to grow it.
+      when:
+        - create_disk_grows is defined
+        - not create_disk_grows | bool
+
+    - name: Grow the root disk when a larger size was requested
+      community.proxmox.proxmox_disk:
+        vmid: "{{ create_vmid | int }}"
+        disk: "{{ proxmox_vm_disk }}"
+        size: "{{ proxmox_vm_disk_size }}"
+        state: resized
+      when:
+        - create_disk_grows is defined
+        - create_disk_grows | bool
+
+    - name: Read the VM's final configuration
+      community.proxmox.proxmox_vm_info:
+        vmid: "{{ create_vmid | int }}"
+        type: qemu
+        config: current
+      register: proxmox_final_lookup
 
     - name: Show deployment summary
       ansible.builtin.debug:
         msg:
-          vmid: "{{ proxmox_vm_vmid | int }}"
+          vmid: "{{ create_vmid | int }}"
           name: "{{ proxmox_vm_name }}"
           source_vmid: "{{ proxmox_template_vmid | int }}"
           source_name: "{{ proxmox_source_vm.name }}"
           node: "{{ proxmox_target_vm.node }}"
-          storage: "{{ proxmox_target_storage }}"
+          storage: "{{ create_target_storage }}"
           bridge: "{{ proxmox_vm_bridge }}"
+          mac_address: >-
+            {{ proxmox_final_lookup.proxmox_vms[0].config[proxmox_vm_nic]
+               | default('') | regex_search('([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}')
+               | default('not found', true) | upper }}
           cloud_init_ip: >-
             {{ proxmox_vm_ipconfig0
                if proxmox_cloud_init_enabled | bool
                else 'inherited from source' }}
-          desired_state: >-
-            {{ 'started' if proxmox_vm_start | bool else 'stopped' }}
+          state: >-
+            stopped; register the MAC address for its fixed lease, then
+            start it in the Proxmox web UI
