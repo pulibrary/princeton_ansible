@@ -248,7 +248,32 @@ otel_receivers:
       memory: {}
       network: {}
 
+  http_check/solr:
+    collection_interval: 60s
+    targets:
+      - endpoint: 'http://localhost/health.json?providers[]=solrstatus'
+        method: GET
+
+  http_check/postgres:
+    collection_interval: 60s
+    targets:
+      - endpoint: 'http://localhost/health.json?providers[]=database'
+        method: GET
+
 otel_processors:
+  # to add attributes to specific metrics
+  resource/solr:
+    attributes:
+      - key: health_monitor.target.service
+        value: solr
+        action: upsert
+
+  resource/postgres:
+    attributes:
+      - key: health_monitor.target.service
+        value: postgres
+        action: upsert
+
   batch:
     send_batch_max_size: 1024
     send_batch_size: 512
@@ -301,6 +326,28 @@ otel_service_pipelines:
       - hostmetrics
     processors:
       - resource
+      - batch
+    exporters:
+      - loadbalancing
+      - debug
+
+  metrics/solr:
+    receivers:
+      - http_check/solr
+    processors:
+      - resource
+      - resource/solr
+      - batch
+    exporters:
+      - loadbalancing
+      - debug
+
+  metrics/postgres:
+    receivers:
+      - http_check/postgres
+    processors:
+      - resource
+      - resource/postgres
       - batch
     exporters:
       - loadbalancing
