@@ -10,7 +10,7 @@ pgcat_admin_password: "{{ vault_pgcat_staging_admin_password }}"
 # staging.yml postgres_leader;
 # lib-postgres-staging2 is a warm standby, not a readable replica, so it is not
 # listed. max_connections there is 400 with ~210 in use before the move.
-# Budget: sum(pool_size) x pgcat_instance_count = 154 x 2 = 308. The cap
+# Budget: sum(pool_size) x pgcat_instance_count = 174 x 2 = 348. The cap
 # leaves room for abid (pool_size 4, 8 total), which still connects directly.
 # Apps that move here stop connecting directly, so the primary's total use
 # does not grow.
@@ -18,7 +18,7 @@ pgcat_upstreams:
   primary:
     host: "lib-postgres-staging1.princeton.edu"
     port: 5432
-    max_server_connections: 320
+    max_server_connections: 360
 
 # Smoke-test pool plus one pool per staging application.
 pgcat_pools:
@@ -181,6 +181,44 @@ pgcat_pools:
     users:
       - username: "{{ vault_tigerdata_staging_db_user }}"
         password: "{{ vault_tigerdata_staging_db_password }}"
+        pool_size: 4
+  # CDH staging apps (pulibrary/cdh-ansible inventory/group_vars/*_staging).
+  # Each password must match that app's vault_db_password in cdh-ansible.
+  # Sizes are the minimum (4); raise one if SHOW POOLS shows cl_waiting > 0.
+  - name: "cdhweb"
+    database: "cdhweb"
+    upstream: "primary"
+    users:
+      - username: "cdhweb"
+        password: "{{ vault_pgcat_staging_cdhweb_password }}"
+        pool_size: 4
+  - name: "cdh_ppa"
+    database: "cdh_ppa"
+    upstream: "primary"
+    users:
+      - username: "cdh_ppa"
+        password: "{{ vault_pgcat_staging_cdh_ppa_password }}"
+        pool_size: 4
+  - name: "cdh_geniza"
+    database: "cdh_geniza"
+    upstream: "primary"
+    users:
+      - username: "cdh_geniza"
+        password: "{{ vault_pgcat_staging_cdh_geniza_password }}"
+        pool_size: 4
+  - name: "cdh_test_htr"
+    database: "cdh_test_htr"
+    upstream: "primary"
+    users:
+      - username: "cdh_test_htr"
+        password: "{{ vault_pgcat_staging_cdh_test_htr_password }}"
+        pool_size: 4
+  - name: "cdh_shxco"
+    database: "cdh_shxco"
+    upstream: "primary"
+    users:
+      - username: "cdh_shxco"
+        password: "{{ vault_pgcat_staging_cdh_shxco_password }}"
         pool_size: 4
 
 # Create the login-only pgcat_smoke role on the primary. No database, no
