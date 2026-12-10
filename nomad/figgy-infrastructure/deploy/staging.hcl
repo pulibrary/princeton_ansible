@@ -1,3 +1,6 @@
+locals {
+  rabbitmq_hosts = ["nomad-client-staging1", "nomad-client-staging3", "nomad-client-staging4"]
+}
 variable "branch_or_sha" {
   type = string
   default = "main"
@@ -74,7 +77,13 @@ job "figgy-infrastructure-staging" {
   }
 
   group "rabbitmq" {
-    count = 3
+    count = length(local.rabbitmq_hosts)
+
+    constraint {
+      attribute = "${node.unique.name}"
+      operator = "set_contains_any"
+      value = join(",", local.rabbitmq_hosts)
+    }
 
     # Remove from consul, wait 10s, then shut down.
     shutdown_delay = "10s"
@@ -155,17 +164,12 @@ job "figgy-infrastructure-staging" {
 
     volume "rabbitmq_data" {
       type = "host"
-      source = "figgy-rabbitmq-staging-cluster"
-      access_mode = "single-node-single-writer"
-      attachment_mode = "file-system"
-      sticky = false
+      source = "rabbitmq"
     }
 
     task "rabbitmq" {
       driver = "docker"
-
-      # Get a task identity, we give it permissions to update consul services for RabbitMQ clustering in the playbook.
-      consul {}
+      user = "999:999"
 
       config {
         image = "rabbitmq:4.3-management"
@@ -205,31 +209,21 @@ job "figgy-infrastructure-staging" {
         EOF
       }
 
-      # Consul clustering docs: https://www.rabbitmq.com/docs/cluster-formation#configuration-3
       template {
         destination = "local/rabbitmq.conf"
         change_mode = "restart"
         data = <<EOF
         cluster_name = figgy-staging
 
-        # Let's use Consul, we got it anyways.
-        cluster_formation.peer_discovery_backend = consul
-        cluster_formation.consul.host = host.containers.internal
-        cluster_formation.consul.port = 8500
-        cluster_formation.consul.scheme = http
-        cluster_formation.consul.acl_token = {{ env "CONSUL_TOKEN" }}
+        cluster_formation.peer_discovery_backend = classic_config
+        cluster_formation.discovery_retry_limit = unlimited
+        %{ for i, h in local.rabbitmq_hosts ~}
+        cluster_formation.classic_config.nodes.${i + 1} = rabbit@${h}.lib.princeton.edu
+        %{ endfor ~}
 
-        cluster_formation.consul.svc = rabbitmq-staging-peers
-        cluster_formation.consul.svc_port = {{ env "NOMAD_PORT_amqp" }}
-        cluster_formation.consul.svc_ttl = 30
-        cluster_formation.consul.deregister_after = 90
-
-        cluster_formation.consul.svc_addr_auto = true
-        cluster_formation.consul.svc_addr_use_nodename = true
-        cluster_formation.consul.use_longname = true
-
-        cluster_formation.consul.lock_prefix = rabbitmq-staging
-        cluster_formation.consul.lock_wait_time = 300
+        quorum_queue.continuous_membership_reconciliation.enabled = true
+        quorum_queue.continuous_membership_reconciliation.target_group_size = 3
+        quorum_queue.continuous_membership_reconciliation.interval = 60000
 
         # Make the default queue a quorum, so it can survive one node dying.
         default_queue_type = quorum
@@ -241,7 +235,7 @@ job "figgy-infrastructure-staging" {
       template {
         destination = "local/enabled_plugins"
         change_mode = "restart"
-        data = "[rabbitmq_management,rabbitmq_prometheus,rabbitmq_peer_discovery_consul,rabbitmq_shovel,rabbitmq_shovel_management].\n"
+        data = "[rabbitmq_management,rabbitmq_prometheus,rabbitmq_shovel,rabbitmq_shovel_management].\n"
       }
 
       resources {

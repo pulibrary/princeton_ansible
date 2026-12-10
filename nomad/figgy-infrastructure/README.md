@@ -10,6 +10,12 @@
 
 This deploys a cluster of three RabbitMQ nodes that replicates all data and fails over, to allow for any single node to be deleted.
 
+Very carefully control which nodes this deploys on by updating the HCL.
+
+- **Rebuilding a node**: Rebuild it, run the `nomad` playbook, then `nomad system gc`.
+- **Adding a node**: Add it to `rabbitmq_hosts` and run this playbook.
+- **Removing a node**: Just don't. If you must, bring it down, remove it from the HCL, exec into one of the allocations from the UI and run `rabbitmqctl forget_cluster_node rabbit@<hostname>.lib.princeton.edu`, then deploy the HCL.
+
 The admin interfaces are available here:
 
 **Staging**: https://figgy-rabbitmq-staging.lib.princeton.edu
