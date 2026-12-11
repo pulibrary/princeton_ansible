@@ -1,0 +1,97 @@
+---
+# PgCat connection pooler running as a Nomad job.
+#
+# This role renders pgcat.toml from the variables below, validates it on the
+# controller, stores it in the job's Nomad Variable, and deploys the Nomad job
+# through roles/nomad_app. See roles/pgcat/README.md.
+
+pgcat_runtime_env: "{{ runtime_env | default('staging') }}"
+pgcat_job_name: "pgcat-{{ pgcat_runtime_env }}"
+# The job reads its config from nomad/jobs/<pgcat_nomad_var_name>. Nomad's
+# default workload identity policy only grants access to nomad/jobs/<job id>,
+# so keep this equal to the job name in the HCL.
+pgcat_nomad_var_name: "{{ pgcat_job_name }}"
+# Number of PgCat allocations. Passed to the job as -var instance_count. Each
+# allocation opens its own server connections, see pgcat_upstreams below.
+pgcat_instance_count: 2
+
+# [general]
+# Ports PgCat listens on. The Nomad job uses the same numbers as static host
+# ports (nomad/pgcat/deploy/staging.hcl); change both together.
+pgcat_listen_port: 6432
+pgcat_prometheus_exporter_port: 9930
+pgcat_worker_threads: 4
+pgcat_admin_username: "pgcat_admin"
+# Required. Set it from vault; the role refuses to run without it.
+pgcat_admin_password: ""
+
+pgcat_connect_timeout_ms: 5000
+pgcat_idle_timeout_ms: 60000
+# Recycle server connections hourly so upstream changes (DNS, failover) are
+# picked up without a restart.
+pgcat_server_lifetime_ms: 3600000
+# 0 disables it. Killing clients idle in a transaction changes application
+# behaviour, so leave it to the application unless asked.
+pgcat_idle_client_in_transaction_timeout_ms: 0
+pgcat_healthcheck_timeout_ms: 1000
+pgcat_healthcheck_delay_ms: 30000
+# Must stay below the Nomad task kill_timeout (30s, the client default
+# max_kill_timeout) so draining finishes before Nomad sends SIGKILL.
+pgcat_shutdown_timeout_ms: 25000
+pgcat_ban_time_s: 60
+pgcat_log_client_connections: false
+pgcat_log_client_disconnections: false
+pgcat_tcp_keepalives_idle: 5
+pgcat_tcp_keepalives_count: 5
+pgcat_tcp_keepalives_interval: 5
+# PgCat -> PostgreSQL TLS. The staging server has ssl=on, but pg_hba allows
+# plain "host" connections from the Nomad clients, matching current app traffic.
+pgcat_server_tls: false
+pgcat_verify_server_certificate: false
+# PgCat calls this validate_config (CONFIG.md says verify_config; the v1.2.0
+# source reads validate_config). With min_pool_size 0 it does not block
+# startup when the upstream is down.
+pgcat_validate_config: true
+# Re-read the config file on an interval. Off: config changes roll out as a
+# health-checked Nomad deployment instead (see README).
+pgcat_autoreload_ms: 0
+
+# Defaults applied to every pool and user unless they override them.
+pgcat_pool_defaults:
+  # session: one server connection per client for the client's lifetime.
+  # Compatible with everything a direct connection supports (prepared
+  # statements, SET, advisory locks, LISTEN/NOTIFY, temp tables).
+  pool_mode: "session"
+  pool_size: 5
+  min_pool_size: 0
+  statement_timeout_ms: 0
+  connect_timeout_ms: 3000
+  idle_timeout_ms: 60000
+
+# PostgreSQL servers PgCat may connect to, by name. Pools refer to these.
+#   max_server_connections: ceiling on connections all PgCat allocations
+#   together may open to this server (sum of pool_size * pgcat_instance_count).
+#   Validation fails if the pools exceed it.
+# pgcat_upstreams:
+#   primary:
+#     host: lib-postgres-staging1.princeton.edu
+#     port: 5432
+#     max_server_connections: 40
+pgcat_upstreams: {}
+
+# Pools. "name" is the database name clients connect to through PgCat.
+# pgcat_pools:
+#   - name: bibdata_alma_staging       # client-facing database name
+#     database: bibdata_alma_staging   # database on the upstream
+#     upstream: primary                # key in pgcat_upstreams
+#     pool_mode: session               # optional, see pgcat_pool_defaults
+#     users:
+#       - username: "{{ bibdata_db_username }}"
+#         password: "{{ bibdata_db_password }}"
+#         pool_size: 5                 # optional
+pgcat_pools: []
+
+# Passed through to roles/nomad_app as database_connections, which creates
+# PostgreSQL roles/databases on the upstream. Leave empty unless the pooler
+# needs a role that does not exist yet.
+pgcat_database_connections: []

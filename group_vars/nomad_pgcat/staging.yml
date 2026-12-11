@@ -1,0 +1,235 @@
+---
+# PgCat staging: lib-postgres-staging.princeton.edu:5432 -> adc-dev (NGINX Plus
+# stream) -> Consul service pgcat-staging -> lib-postgres-staging1.
+# Loaded by playbooks/nomad_pgcat.yml. Secrets live in vault.yml next to this.
+pgcat_instance_count: 2
+pgcat_admin_username: "pgcat_admin"
+pgcat_admin_password: "{{ vault_pgcat_staging_admin_password }}"
+
+# lib-postgres-staging1 is the PostgreSQL 15 primary (group_vars/postgresql/
+# staging.yml postgres_leader;
+# lib-postgres-staging2 is a warm standby, not a readable replica, so it is not
+# listed. max_connections there is 400 with ~210 in use before the move.
+# Budget: sum(pool_size) x pgcat_instance_count = 174 x 2 = 348. The cap
+# leaves room for abid (pool_size 4, 8 total), which still connects directly.
+# Apps that move here stop connecting directly, so the primary's total use
+# does not grow.
+pgcat_upstreams:
+  primary:
+    host: "lib-postgres-staging1.princeton.edu"
+    port: 5432
+    max_server_connections: 360
+
+# Smoke-test pool plus one pool per staging application.
+pgcat_pools:
+  - name: "pgcat_smoke"
+    database: "postgres"
+    upstream: "primary"
+    pool_mode: "session"
+    users:
+      - username: "pgcat_smoke"
+        password: "{{ vault_pgcat_staging_smoke_password }}"
+        pool_size: 2
+  # Application pools: every staging app on lib-postgres-staging1 connects
+  # through PgCat (figgy and orcid have their own servers). The pool name is
+  # the real database name, so each app only changes its host to
+  # lib-postgres-staging.princeton.edu; postgres_host / db_host in the app's
+  # group_vars stay the real server for database and pg_hba management.
+  # Credentials come from each app's own vault (playbooks/nomad_pgcat.yml).
+  #
+  # Session mode pins one server connection per client connection, so
+  # pool_size must cover the app's own connection pool. Sizes are
+  # ceil(observed / 2) + 2, minimum 4, from pg_stat_activity on 2026-12-07
+  # (dpulc 93, dpul 42, orangelight 7, bibdata 6, repec 5, the rest <= 4).
+  # A client that finds its pool full waits connect_timeout, then errors.
+  - name: "allsearch_api_staging"  # group_vars/allsearch_api
+    database: "allsearch_api_staging"
+    upstream: "primary"
+    users:
+      - username: "allsearch_api_staging"
+        password: "{{ vault_allsearch_api_staging_dbuser_password }}"
+        pool_size: 4
+  - name: "analytics_staging"  # group_vars/analytics
+    database: "analytics_staging"
+    upstream: "primary"
+    users:
+      - username: "analytics_staging"
+        password: "{{ vault_analytics_staging_db_password }}"
+        pool_size: 4
+  - name: "{{ vault_approvals_staging_db_name }}"  # group_vars/approvals
+    database: "{{ vault_approvals_staging_db_name }}"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_approvals_staging_db_user }}"
+        password: "{{ vault_approvals_staging_db_password }}"
+        pool_size: 6
+  - name: "bibdata_alma_staging"  # group_vars/bibdata
+    database: "bibdata_alma_staging"
+    upstream: "primary"
+    users:
+      - username: "{{ bibdata_db_username }}"
+        password: "{{ bibdata_db_password }}"
+        pool_size: 5
+  - name: "dpul_staging"  # group_vars/dpul
+    database: "dpul_staging"
+    upstream: "primary"
+    users:
+      - username: "dpul_staging"
+        password: "{{ vault_dpul_staging_db_password }}"
+        pool_size: 23
+  - name: "dpulc_staging"  # group_vars/dpulc
+    database: "dpulc_staging"
+    upstream: "primary"
+    users:
+      - username: "dpulc_staging"
+        password: "{{ vault_dpul_c_staging_db_password }}"
+        pool_size: 49
+  - name: "dss_staging"  # group_vars/dss
+    database: "dss_staging"
+    upstream: "primary"
+    users:
+      - username: "dss"
+        password: "{{ vault_dss_db_password }}"
+        pool_size: 4
+  - name: "grafana-staging"  # group_vars/grafana
+    database: "grafana-staging"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_grafana_staging_db_user }}"
+        password: "{{ vault_grafana_staging_db_password }}"
+        pool_size: 4
+  - name: "imagecat_rails_staging"  # group_vars/imagecat
+    database: "imagecat_rails_staging"
+    upstream: "primary"
+    users:
+      - username: "imagecat_rails_staging"
+        password: "{{ vault_imagecat_staging_db_password }}"
+        pool_size: 4
+  - name: "lib_jobs_staging"  # group_vars/lib_jobs
+    database: "lib_jobs_staging"
+    upstream: "primary"
+    users:
+      - username: "lib_jobs"
+        password: "{{ vault_lib_jobs_staging_db_password }}"
+        pool_size: 4
+  - name: "{{ vault_lockers_and_study_spaces_staging_db_name }}"  # group_vars/lockers_and_study_spaces
+    database: "{{ vault_lockers_and_study_spaces_staging_db_name }}"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_lockers_and_study_spaces_staging_db_user }}"
+        password: "{{ vault_lockers_and_study_spaces_staging_db_password }}"
+        pool_size: 4
+  - name: "{{ vault_ol_staging_db_name }}"  # group_vars/orangelight
+    database: "{{ vault_ol_staging_db_name }}"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_ol_staging_db_user }}"
+        password: "{{ vault_ol_staging_db_password }}"
+        pool_size: 6
+  - name: "{{ vault_ol_dedupe_db_name }}"  # group_vars/orangelight (dedupe)
+    database: "{{ vault_ol_dedupe_db_name }}"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_ol_dedupe_db_user }}"
+        password: "{{ vault_ol_dedupe_db_password }}"
+        pool_size: 6
+  - name: "pdc_describe_staging"  # group_vars/pdc_describe
+    database: "pdc_describe_staging"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_pdc_describe_staging_db_user }}"
+        password: "{{ vault_pdc_describe_staging_db_password }}"
+        pool_size: 4
+  - name: "pdc_discovery_staging"  # group_vars/pdc_discovery
+    database: "pdc_discovery_staging"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_pdc_discovery_staging_db_user }}"
+        password: "{{ vault_pdc_discovery_staging_db_password }}"
+        pool_size: 4
+  - name: "pulfalight_staging"  # group_vars/pulfalight
+    database: "pulfalight_staging"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_pulfalight_staging_db_user }}"
+        password: "{{ vault_pulfalight_staging_db_password }}"
+        pool_size: 4
+  - name: "pulfalight_qa"  # group_vars/pulfalight (qa)
+    database: "pulfalight_qa"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_pulfalight_qa_db_user }}"
+        password: "{{ vault_pulfalight_qa_db_password }}"
+        pool_size: 4
+  - name: "pulmap_staging"  # group_vars/pulmap
+    database: "pulmap_staging"
+    upstream: "primary"
+    users:
+      - username: "pulmap_staging"
+        password: "{{ vault_pulmap_staging_db_password }}"
+        pool_size: 4
+  - name: "{{ vault_repec_staging_db_name }}"  # group_vars/repec
+    database: "{{ vault_repec_staging_db_name }}"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_repec_staging_db_user }}"
+        password: "{{ vault_repec_staging_db_password }}"
+        pool_size: 5
+  - name: "{{ vault_tigerdata_staging_db_name }}"  # group_vars/tigerdata
+    database: "{{ vault_tigerdata_staging_db_name }}"
+    upstream: "primary"
+    users:
+      - username: "{{ vault_tigerdata_staging_db_user }}"
+        password: "{{ vault_tigerdata_staging_db_password }}"
+        pool_size: 4
+  # CDH staging apps (pulibrary/cdh-ansible inventory/group_vars/*_staging).
+  # Each password must match that app's vault_db_password in cdh-ansible.
+  # Sizes are the minimum (4); raise one if SHOW POOLS shows cl_waiting > 0.
+  - name: "cdhweb"
+    database: "cdhweb"
+    upstream: "primary"
+    users:
+      - username: "cdhweb"
+        password: "{{ vault_pgcat_staging_cdhweb_password }}"
+        pool_size: 4
+  - name: "cdh_ppa"
+    database: "cdh_ppa"
+    upstream: "primary"
+    users:
+      - username: "cdh_ppa"
+        password: "{{ vault_pgcat_staging_cdh_ppa_password }}"
+        pool_size: 4
+  - name: "cdh_geniza"
+    database: "cdh_geniza"
+    upstream: "primary"
+    users:
+      - username: "cdh_geniza"
+        password: "{{ vault_pgcat_staging_cdh_geniza_password }}"
+        pool_size: 4
+  - name: "cdh_test_htr"
+    database: "cdh_test_htr"
+    upstream: "primary"
+    users:
+      - username: "cdh_test_htr"
+        password: "{{ vault_pgcat_staging_cdh_test_htr_password }}"
+        pool_size: 4
+  - name: "cdh_shxco"
+    database: "cdh_shxco"
+    upstream: "primary"
+    users:
+      - username: "cdh_shxco"
+        password: "{{ vault_pgcat_staging_cdh_shxco_password }}"
+        pool_size: 4
+
+# Create the login-only pgcat_smoke role on the primary. No database, no
+# grants: it can connect to "postgres" (PUBLIC CONNECT) and run SELECT 1.
+# roles/nomad_app also ensures the Nomad staging clients are in pg_hba (they
+# already are, so that is a no-op).
+pgcat_database_connections:
+  - db_host: "lib-postgres-staging1.princeton.edu"
+    db_admin_user: "postgres"
+    db_user: "pgcat_smoke"
+    db_password: "{{ vault_pgcat_staging_smoke_password }}"
+# Needed by roles/nomad_app's pg_hba task and reload handler.
+postgres_version: "15"
+db_host: "lib-postgres-staging1.princeton.edu"
