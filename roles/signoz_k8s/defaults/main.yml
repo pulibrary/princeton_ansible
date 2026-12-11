@@ -158,6 +158,22 @@ signoz_clickhouse_client_argv:
 signoz_otel_internal_metrics_enabled: true
 signoz_otel_internal_metrics_interval_ms: 30000
 
+# Bound the collector's memory. Without this, a ClickHouse backlog keeps every
+# queued batch in memory; production reached 48 GiB. memory_limiter forces GC
+# at limit - spike and refuses new data at the limit, so senders see a
+# retryable error instead of the node running out of memory.
+signoz_otel_memory_limiter_enabled: true
+signoz_otel_memory_limiter_check_interval: 1s
+signoz_otel_memory_limiter_limit_mib: 12288
+signoz_otel_memory_limiter_spike_limit_mib: 3072
+# Helm replaces lists instead of merging them, so putting memory_limiter first
+# means restating each pipeline's processors. These are the chart 0.151.0
+# defaults; recheck them when signoz_chart_version changes.
+signoz_otel_pipeline_processors:
+  logs: [signozlogsnormalizer, filter/drop_stale, batch]
+  metrics: [filter/drop_stale, batch]
+  traces: [signozspanmetrics/delta, signozspanmapper, signozllmpricing, filter/drop_stale, batch]
+
 # SigNoz alert rules for the collector's logs exporter, managed through the
 # SigNoz API. Needs an API key (Settings > API Keys) and the names of
 # existing notification channels; the role never creates channels.

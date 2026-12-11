@@ -293,6 +293,35 @@ filled because ClickHouse inserts were timing out. A persistent queue would
 need a `file_storage` extension and a volume for the collector, which is a
 separate change.
 
+### Collector memory limit
+
+The collector has no memory limit of its own. When ClickHouse falls behind,
+the logs exporter's queue fills (1000 batches of up to 50,000 records) and
+the collector keeps all of it in memory. Production held 9–23 GiB for hours
+at a time and peaked at 48 GiB, on nodes with 62.7 GiB allocatable.
+
+With `signoz_otel_memory_limiter_enabled` (default `true`) the role adds a
+`memory_limiter` processor and puts it first in the `logs`, `metrics` and
+`traces` pipelines:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `signoz_otel_memory_limiter_limit_mib` | `12288` | Refuse new data above this |
+| `signoz_otel_memory_limiter_spike_limit_mib` | `3072` | Force GC from `limit - spike` (9 GiB) |
+| `signoz_otel_memory_limiter_check_interval` | `1s` | How often memory is measured |
+
+When the limit is reached, receivers return a retryable error. OTLP senders
+retry. Clients of the HTTP log receivers (`httplogreceiver/heroku`,
+`httplogreceiver/json`) get an error and may drop the data. This replaces
+running the node out of memory.
+
+Helm replaces lists, so `signoz_otel_pipeline_processors` restates each
+pipeline's processors from chart 0.151.0. **When `signoz_chart_version`
+changes, compare these lists with the new chart's
+`otelCollector.config.service.pipelines`**; a processor the chart adds would
+otherwise be dropped. The chart's internal `metrics/meter` pipeline is left
+as the chart defines it.
+
 ## Checkmk checks (independent of SigNoz)
 
 Both are agent local checks, so they notify through Checkmk even when SigNoz
