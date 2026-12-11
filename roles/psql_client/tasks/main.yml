@@ -17,6 +17,18 @@
   delegate_to: "{{ postgres_host }}"
   notify: Reload remote postgres
 
+# A hostname line only matches when the client IP has reverse DNS; hosts
+# without a PTR record need their address listed. Same line format as
+# cdh-ansible's postgresql role, so existing entries are not duplicated.
+- name: Ensure access to postgres server by client IP
+  become: true
+  ansible.builtin.lineinfile:
+    path: "/etc/postgresql/{{ postgres_version }}/main/pg_hba.conf"
+    line: "host    all             all             {{ ansible_facts['default_ipv4']['address'] }}/32       md5"
+  delegate_to: "{{ postgres_host }}"
+  notify: Reload remote postgres
+  when: postgres_pg_hba_client_ip | bool
+
 - name: Ensure postgres user account for app exists
   run_once: true
   delegate_to: "{{ postgres_host }}"
@@ -67,3 +79,7 @@
     owner: "{{ application_dbuser_name }}"
     state: "present"
   # changed_when: false
+
+- name: Backup postgres database
+  ansible.builtin.import_tasks: backup_db.yml
+  when: postgres_backup_enabled | bool

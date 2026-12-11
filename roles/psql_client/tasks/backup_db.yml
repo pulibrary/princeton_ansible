@@ -1,0 +1,34 @@
+---
+# Back up the app database to a file on the app host (not the db host).
+# Ported from cdh-ansible's postgresql role. Connects to postgres_host
+# directly with the app's credentials, so the app host needs a pg_hba entry
+# (see postgres_pg_hba_client_ip for hosts without reverse DNS).
+- name: Backup postgres database
+  run_once: true
+  tags: db_backup
+  block:
+    - name: Check postgres backup path
+      become: true
+      become_user: "{{ deploy_user }}"
+      ansible.builtin.file:
+        dest: "{{ db_backup_path | dirname }}"
+        state: directory
+        owner: "{{ deploy_user }}"
+        group: "{{ deploy_user }}"
+        mode: "0755"
+
+    - name: Dump postgres database to backup path
+      # a fresh dump on every run is the point; skip it in molecule's idempotence check
+      tags: molecule-idempotence-notest
+      become: true
+      become_user: "{{ deploy_user }}"
+      community.postgresql.postgresql_db:
+        name: "{{ application_db_name }}"
+        login_host: "{{ postgres_host }}"
+        login_port: "{{ postgres_port }}"
+        login_user: "{{ application_dbuser_name }}"
+        login_password: "{{ application_dbuser_password }}"
+        encoding: "UTF-8"
+        owner: "{{ application_dbuser_name }}"
+        state: "dump"
+        target: "{{ db_backup_path }}"

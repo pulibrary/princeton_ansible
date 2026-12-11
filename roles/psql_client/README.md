@@ -1,4 +1,4 @@
-# psql-client
+# psql_client
 =========
 
 Connects to a remote postgres server and uses provided admin credentials to create a new database and user account for a given application. It can also manage database backups.
@@ -35,7 +35,8 @@ This role requires the `community.postgresql` collection to manage the database 
 ### Feature Flags
 
 - `postgres_setup_enabled`: whether to run the installation, configuration, and user/db creation tasks (default: `true`)
-- `postgres_backup_enabled`: whether to run the database backup tasks (default: `true`)
+- `postgres_backup_enabled`: dump the app database to `db_backup_path` on the app host on every run, connecting to `postgres_host` with the app's credentials (default: `false`)
+- `postgres_pg_hba_client_ip`: also add the client's IP (`/32`) to `pg_hba.conf`, not just its FQDN. A hostname entry only matches when the client IP has reverse DNS, so turn this on for hosts without a PTR record (default: `false`)
 
 ## Example Playbook
 ------------
@@ -48,5 +49,15 @@ This role requires the `community.postgresql` collection to manage the database 
         application_db_name: my_app_db
         deploy_user: my_deploy_user
       roles:
-         - psql-client
+         - psql_client
+```
+
+From another repository that installs princeton_ansible as a collection
+(for example cdh-ansible), use the fully qualified name:
+
+```yml
+      roles:
+        - role: pulibrary.princeton_ansible.psql_client
+          tags:
+            - postgresql
 ```
