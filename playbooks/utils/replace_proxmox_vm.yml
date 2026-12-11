@@ -48,6 +48,9 @@
     # proxmox_target_node defaults to the old VM's node and
     # proxmox_target_storage to the storage holding the old VM's first disk.
     proxmox_clone_format: qcow2
+    # Block storages hold raw volumes only, so clones onto them use raw
+    # whatever proxmox_clone_format says. The exception is LVM storage with
+    # snapshot-as-volume-chain enabled (PVE 9+), which holds qcow2 volumes.
     proxmox_raw_only_storage_types:
       - lvm
       - lvmthin
@@ -287,13 +290,22 @@
           {{ proxmox_storage_lookup.proxmox_storages | map(attribute='storage') | join(', ') }}.
 
     - name: Choose the disk format for the target storage
+      vars:
+        replace_target_storage_config: >-
+          {{ proxmox_storage_lookup.proxmox_storages
+             | selectattr('storage', 'equalto', replace_target_storage)
+             | first }}
+        replace_target_storage_holds_qcow2: >-
+          {{ replace_target_storage_config.type
+               not in proxmox_raw_only_storage_types
+             or (replace_target_storage_config.type == 'lvm'
+                 and (replace_target_storage_config['snapshot-as-volume-chain']
+                      | default(0) | int) == 1) }}
       ansible.builtin.set_fact:
         proxmox_disk_format: >-
-          {{ 'raw'
-             if (proxmox_storage_lookup.proxmox_storages
-                 | selectattr('storage', 'equalto', replace_target_storage)
-                 | map(attribute='type') | first) in proxmox_raw_only_storage_types
-             else proxmox_clone_format }}
+          {{ proxmox_clone_format
+             if replace_target_storage_holds_qcow2 | bool
+             else 'raw' }}
 
     - name: Work out the VMID range for the replacement
       ansible.builtin.set_fact:
