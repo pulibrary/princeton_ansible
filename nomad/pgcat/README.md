@@ -65,6 +65,14 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
   Consul first.
 - **Health checks** are TCP on the pooler port and HTTP `/metrics`. The
   upstream is not part of the check: restarting PgCat does not fix PostgreSQL.
+- **Metrics in SigNoz.** PgCat only serves Prometheus `/metrics` and cannot
+  push OTLP. An `alloy` sidecar task (poststart, `grafana/alloy` pinned by
+  digest) scrapes this allocation's port 9930 every 60s and pushes OTLP/HTTP
+  to the node's log-shipping Alloy on port 4318, the same path traefik-wall
+  uses; log-shipping exports to SigNoz. In SigNoz, filter on
+  `service.name = pgcat-staging`; `host.name` tells the two allocations apart.
+  Metric names are PgCat's own (`pgcat_pools_cl_waiting`,
+  `pgcat_pools_sv_active`, ...).
 - **Image** `ghcr.io/postgresml/pgcat:v1.2.0`, pinned by digest. v1.2.0
   (2024-08-30) is the latest tagged release; config keys were checked against
   that tag's `CONFIG.md`, `pgcat.toml` and `src/config.rs`. Where they

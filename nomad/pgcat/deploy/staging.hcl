@@ -149,5 +149,98 @@ EOF
         memory = 256
       }
     }
+
+    # Sends PgCat's Prometheus metrics to SigNoz. PgCat cannot push OTLP, so
+    # Alloy scrapes /metrics on this allocation and pushes OTLP to the
+    # node's log-shipping Alloy on port 4318 (the same path traefik-wall
+    # uses), which exports to SigNoz. A poststart sidecar: it starts after
+    # PgCat, and the group's restart block (mode "delay") keeps a crashing
+    # sidecar from failing a running allocation. During a deploy it must be
+    # healthy too, so a broken sidecar config is rolled back by auto_revert.
+    task "alloy" {
+      driver = "docker"
+
+      lifecycle {
+        hook    = "poststart"
+        sidecar = true
+      }
+
+      env {
+        NODE_NAME = "${node.unique.name}"
+      }
+
+      config {
+        # v1.22.0, multi-arch index digest, verified 2026-12-12.
+        image = "docker.io/grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189"
+        args = [
+          "run",
+          "--storage.path=/var/lib/alloy/data",
+          "local/config.alloy",
+        ]
+      }
+
+      template {
+        destination = "local/config.alloy"
+        data        = <<EOH
+logging {
+    level  = "warn"
+    format = "logfmt"
+}
+
+prometheus.scrape "pgcat" {
+    targets = [{
+        __address__ = "{{ env "NOMAD_ADDR_metrics" }}",
+    }]
+    forward_to      = [otelcol.receiver.prometheus.bridge.receiver]
+    scrape_interval = "60s"
+    job_name        = "pgcat"
+}
+
+otelcol.receiver.prometheus "bridge" {
+    output {
+        metrics = [otelcol.processor.transform.resource_attrs.input]
+    }
+}
+
+otelcol.processor.transform "resource_attrs" {
+    error_mode = "propagate"
+
+    metric_statements {
+        context = "resource"
+        statements = [
+            "set(attributes[\"service.name\"], \"pgcat-staging\")",
+            "set(attributes[\"deployment.environment\"], \"staging\")",
+            "set(attributes[\"host.name\"], \"{{ env "NODE_NAME" }}\")",
+        ]
+    }
+
+    output {
+        metrics = [otelcol.processor.batch.default.input]
+    }
+}
+
+otelcol.processor.batch "default" {
+    timeout = "5s"
+    output {
+        metrics = [otelcol.exporter.otlphttp.node.input]
+    }
+}
+
+otelcol.exporter.otlphttp "node" {
+    client {
+        endpoint = "http://{{ env "NOMAD_IP_metrics" }}:4318"
+        tls {
+            insecure = true
+        }
+    }
+}
+EOH
+      }
+
+      resources {
+        cpu    = 100
+        memory = 128
+      }
+    }
   }
 }
