@@ -14,17 +14,35 @@ pgcat_admin_password: "{{ vault_pgcat_staging_admin_password }}"
 # leaves room for abid (pool_size 4, 8 total), which still connects directly.
 # Apps that move here stop connecting directly, so the primary's total use
 # does not grow.
+#
+# postgres18-staging1 is the PostgreSQL 18 primary (group_vars/postgresql18/
+# staging.yml postgres_leader), max_connections 400 (role default). Each
+# upstream has its own budget; a pool reaches one upstream, chosen by its
+# `upstream` key. Moving an app from 15 to 18 changes only its pool's
+# upstream: the pool name (the database name clients use) stays the same.
 pgcat_upstreams:
   primary:
     host: "lib-postgres-staging1.princeton.edu"
     port: 5432
     max_server_connections: 360
+  postgres18:
+    host: "postgres18-staging1.lib.princeton.edu"
+    port: 5432
+    max_server_connections: 360
 
-# Smoke-test pool plus one pool per staging application.
+# Smoke-test pools (one per upstream) plus one pool per staging application.
 pgcat_pools:
   - name: "pgcat_smoke"
     database: "postgres"
     upstream: "primary"
+    pool_mode: "session"
+    users:
+      - username: "pgcat_smoke"
+        password: "{{ vault_pgcat_staging_smoke_password }}"
+        pool_size: 2
+  - name: "pgcat_smoke_pg18"
+    database: "postgres"
+    upstream: "postgres18"
     pool_mode: "session"
     users:
       - username: "pgcat_smoke"
