@@ -33,6 +33,13 @@
 #     -e standby_data_mount=/ \
 #     -e standby_hba_source=lib-postgres-staging1.princeton.edu
 # Run it with --check first: every assertion and read-only probe still runs.
+#
+# PostgreSQL 18 (postgres18-staging2 from postgres18-staging1, then
+# postgres18-staging3 from postgres18-staging2): add
+#   -e standby_group_vars=postgresql18
+# and use the postgres18 host names, IPs and slot names. The upstream's major
+# version must match the group's postgres_version or the play stops.
+# Runbook: nomad/pgcat/PG18_NEW_PAIR.md
 - name: Seed a staging PostgreSQL standby from an explicit upstream
   hosts: "{{ standby_target | default('standby_target_not_set') }}"
   remote_user: pulsys
@@ -42,15 +49,21 @@
   # what this play needs explicitly, like the other utils playbooks.
   vars_files:
     - ../../group_vars/all/vault.yml # vault_postgresql_replication_password
-    - ../../group_vars/postgresql/staging.yml
+    # PostgreSQL 15 by default; pass -e standby_group_vars=postgresql18 for the
+    # postgres18 hosts, so postgres_version and the paths below follow.
+    - "../../group_vars/{{ standby_group_vars | default('postgresql') }}/staging.yml"
     - ../../group_vars/postgresql/vault.yml
   vars:
     standby_allowed_targets:
       - lib-postgres-staging2.princeton.edu
       - lib-postgres-staging3.princeton.edu
+      - postgres18-staging2.lib.princeton.edu
+      - postgres18-staging3.lib.princeton.edu
     standby_allowed_upstreams:
       - lib-postgres-staging1.princeton.edu
       - lib-postgres-staging3.princeton.edu
+      - postgres18-staging1.lib.princeton.edu
+      - postgres18-staging2.lib.princeton.edu
     standby_expected_virtualization: kvm
     standby_pg_version: "{{ postgres_version | string }}"
     standby_data_dir: "/var/lib/postgresql/{{ standby_pg_version }}/main"
