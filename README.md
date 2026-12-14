@@ -254,10 +254,10 @@ volumes, and images:
 ```text
 cd to the role in question
 % env -u ANSIBLE_VAULT_IDENTITY_LIST -u ANSIBLE_VAULT_PASSWORD_FILE molecule destroy
-% docker ps -qaf ancestor=quay.io/pulibrary/jammy-ansible:latest | xargs docker stop
-% docker ps -qaf ancestor=quay.io/pulibrary/jammy-ansible:latest | xargs docker rm
+% docker ps -qaf ancestor=ghcr.io/pulibrary/vm-builds/ubuntu-22.04:latest | xargs docker stop
+% docker ps -qaf ancestor=ghcr.io/pulibrary/vm-builds/ubuntu-22.04:latest | xargs docker rm
 % docker volume ls -qf dangling=true | xargs docker volume rm
-% docker rmi quay.io/pulibrary/jammy-ansible
+% docker rmi ghcr.io/pulibrary/vm-builds/ubuntu-22.04
 % env -u ANSIBLE_VAULT_IDENTITY_LIST -u ANSIBLE_VAULT_PASSWORD_FILE molecule converge
 ```
 
