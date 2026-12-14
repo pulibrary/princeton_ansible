@@ -1,0 +1,76 @@
+---
+# Build the_silver_searcher (ag) from source on EL10.
+#
+# EPEL 10 does not ship the_silver_searcher, and upstream ag only supports
+# PCRE1, which EL10 dropped. Fedora builds ag against PCRE2 with Debian's
+# patch (https://bugs.debian.org/999962); we apply the same patch to the same
+# upstream commit Fedora packages and install into /usr/local.
+
+- name: Common | ag | Install build dependencies
+  ansible.builtin.dnf:
+    name:
+      - autoconf
+      - automake
+      - gcc
+      - make
+      - patch
+      - pcre2-devel
+      - pkgconf-pkg-config
+      - xz-devel
+      - zlib-devel
+    state: present
+
+- name: Common | ag | Check installed version
+  ansible.builtin.command: /usr/local/bin/ag --version
+  register: common_ag_installed
+  changed_when: false
+  failed_when: false
+
+- name: Common | ag | Build and install from source
+  when: >-
+    common_ag_installed.rc != 0
+    or 'pcre2' not in common_ag_installed.stdout
+  block:
+    - name: Common | ag | Create build directory
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: ag
+      register: common_ag_build
+
+    - name: Common | ag | Download source
+      ansible.builtin.get_url:
+        url: "https://github.com/ggreer/the_silver_searcher/archive/{{ common_ag_commit }}.tar.gz"
+        dest: "{{ common_ag_build.path }}/ag.tar.gz"
+        checksum: "sha256:{{ common_ag_sha256 }}"
+        mode: "0644"
+
+    - name: Common | ag | Unpack source
+      ansible.builtin.unarchive:
+        src: "{{ common_ag_build.path }}/ag.tar.gz"
+        dest: "{{ common_ag_build.path }}"
+        remote_src: true
+
+    - name: Common | ag | Apply PCRE2 patch
+      ansible.posix.patch:
+        src: the_silver_searcher-pcre2.patch
+        basedir: "{{ common_ag_build.path }}/the_silver_searcher-{{ common_ag_commit }}"
+        strip: 1
+
+    - name: Common | ag | Configure and compile
+      ansible.builtin.command: ./build.sh --prefix=/usr/local
+      args:
+        chdir: "{{ common_ag_build.path }}/the_silver_searcher-{{ common_ag_commit }}"
+      changed_when: true
+
+    - name: Common | ag | Install
+      ansible.builtin.command: make install
+      args:
+        chdir: "{{ common_ag_build.path }}/the_silver_searcher-{{ common_ag_commit }}"
+      changed_when: true
+
+  always:
+    - name: Common | ag | Remove build directory
+      ansible.builtin.file:
+        path: "{{ common_ag_build.path }}"
+        state: absent
+      when: common_ag_build.path is defined
