@@ -2,7 +2,7 @@
 
 `lib-postgres-staging.princeton.edu:5432` is a service endpoint, not a VM.
 It is a PgCat connection pooler running on the production Nomad cluster's
-`staging` node pool, in front of the staging PostgreSQL 15 primary.
+`staging` node pool, in front of the staging PostgreSQL 15 and 18 primaries.
 
 ```
 client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
@@ -10,8 +10,12 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
                       NGINX Plus stream, allow-listed
                         └─ Consul SRV _pgcat-staging._tcp.service.consul (resolver valid=5s)
                             └─ Nomad job pgcat-staging, 2 allocs on distinct hosts, static ports 6432/9930
-                                └─ lib-postgres-staging1.princeton.edu:5432 (primary, SCRAM)
+                                ├─ lib-postgres-staging1.princeton.edu:5432 (PostgreSQL 15 primary, SCRAM)
+                                └─ postgres18-staging1.lib.princeton.edu:5432 (PostgreSQL 18 primary, SCRAM)
 ```
+
+The database name a client connects with picks the pool, and each pool
+points at one upstream, so one PgCat serves both servers.
 
 | Piece | Where |
 | --- | --- |
@@ -73,6 +77,17 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
   `service.name = pgcat-staging`; `host.name` tells the two allocations apart.
   Metric names are PgCat's own (`pgcat_pools_cl_waiting`,
   `pgcat_pools_sv_active`, ...).
+- **Several PostgreSQL versions.** Each entry in `pgcat_upstreams` is a
+  server with its own `max_server_connections` budget; each pool names one
+  upstream. PgCat speaks wire protocol 3.0 to every server, which
+  PostgreSQL 15 and 18 both accept. Tested locally (2026-12-13) with the
+  pinned image and role-rendered config: one PgCat serving 15 and 18 pools
+  at once, the same username in both, and each pool reaching its own server.
+  A broken 18 upstream (host missing, `pg_hba` reject, or role missing) does
+  not stop PgCat from starting or affect the 15 pools; only that pool's
+  clients get `Pool down`, and it recovers once the server is back. Moving an
+  app from 15 to 18 changes only its pool's `upstream`; the pool name, and so
+  the app's database name, stays the same.
 - **Image** `ghcr.io/postgresml/pgcat:v1.2.0`, pinned by digest. v1.2.0
   (2024-08-30) is the latest tagged release; config keys were checked against
   that tag's `CONFIG.md`, `pgcat.toml` and `src/config.rs`. Where they
@@ -90,6 +105,11 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
    `vault_pgcat_staging_smoke_password`.
 2. VPN, Nomad login (`./bin/login`), ssh to lib-postgres-staging1 and the
    adc-dev hosts, and the devbox shell for vault.
+3. For the PostgreSQL 18 upstream (postgres18-staging1): `pg_hba.conf` there
+   allows the Nomad staging clients (nomad-client-staging1..4, where the
+   allocations run), and the login-only role `pgcat_smoke` exists with the
+   same password as on lib-postgres-staging1. Until then PgCat still starts,
+   but the `pgcat_smoke_pg18` pool answers `Pool down`.
 
 ## Deploy
 
@@ -139,6 +159,11 @@ unset v
 Expected: `pgcat_smoke|postgres|172.20.80.197|f`: the role, the upstream
 database behind the `pgcat_smoke` pool, lib-postgres-staging1, and the
 primary.
+
+For the PostgreSQL 18 upstream, use `dbname=pgcat_smoke_pg18` and add
+`current_setting('server_version_num')` to the select. Expect the role,
+`postgres`, postgres18-staging1's address, `f`, and a version starting
+with `18`.
 
 ### Admin console
 
