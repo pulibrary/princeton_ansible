@@ -1,0 +1,31 @@
+---
+- name: Verify
+  hosts: all
+  gather_facts: false
+  vars:
+    desired_nodejs_version: v22.12.0
+  tasks:
+    - name: Verify node is installed
+      ansible.builtin.command:
+        cmd: /usr/local/bin/node --version
+      register: nodejs_verify_node
+      changed_when: false
+
+    - name: Verify corepack is installed
+      ansible.builtin.command:
+        cmd: /usr/local/bin/corepack --version
+      register: nodejs_verify_corepack
+      changed_when: false
+
+    - name: Verify yarn is not installed
+      ansible.builtin.command:
+        cmd: /usr/local/bin/yarn --version
+      register: nodejs_verify_yarn
+      changed_when: false
+      failed_when: false
+
+    - name: Assert expected Node and Yarn state
+      ansible.builtin.assert:
+        that:
+          - nodejs_verify_node.stdout == desired_nodejs_version
+          - nodejs_verify_yarn.msg == "Error executing command."

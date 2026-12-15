@@ -56,7 +56,7 @@ def roles_dependant_on_changed_roles():
 
 
 def run_test(role):
-    exit_code = os.system('cd  roles/' + role + ' && molecule test')
+    exit_code = os.system('cd  roles/' + role + ' && molecule test --all')
     if not exit_code == 0:
         raise Exception('Molecule tests failed')
 
