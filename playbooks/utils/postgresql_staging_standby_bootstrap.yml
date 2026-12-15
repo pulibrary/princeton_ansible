@@ -1,0 +1,528 @@
+---
+# Seed ONE staging PostgreSQL standby with pg_basebackup.
+#
+# This is the only supported way to create a standby in
+# postgres_staging_cluster: group_vars/postgres_staging_cluster.yml turns off
+# the postgresql role's wipe-and-reseed path. The playbook never promotes, and
+# never restarts the upstream: the upstream only gets one pg_hba.conf line and
+# a reload. Runbook: team-handbook, runbooks/proxmox_postgres_migration.md
+#
+# It refuses to run unless --limit, standby_target and standby_confirm all name
+# the same host, that host is a KVM (Proxmox) guest holding standby_target_ip,
+# the data directory sits on standby_data_mount with room for the upstream, and
+# the data directory is empty or holds only the cluster the Debian package
+# created. Anything else (a partial copy, a real cluster) stops the play. A
+# target that is already a standby of the same upstream cluster is not copied
+# again: it is started if stopped, and its streaming is verified.
+#
+# Prerequisite: the postgresql role has run on the target with
+#   -e '{"postgresql_cluster": false}'
+# so packages, postgresql.conf and conf.d match the rest of the cluster.
+#
+# Example (Proxmox VM lib-postgres-staging3 from the VMware primary):
+#   ansible-playbook playbooks/utils/postgresql_staging_standby_bootstrap.yml \
+#     --limit lib-postgres-staging3.princeton.edu \
+#     -e standby_target=lib-postgres-staging3.princeton.edu \
+#     -e standby_confirm=lib-postgres-staging3.princeton.edu \
+#     -e standby_target_ip=172.20.80.109 \
+#     -e standby_upstream=lib-postgres-staging1.princeton.edu \
+#     -e standby_upstream_ip=172.20.80.197 \
+#     -e standby_upstream_role=primary \
+#     -e standby_application_name=lib_postgres_staging3 \
+#     -e standby_slot_name=lib_postgres_staging3 \
+#     -e standby_data_mount=/ \
+#     -e standby_hba_source=lib-postgres-staging1.princeton.edu
+# Run it with --check first: every assertion and read-only probe still runs.
+- name: Seed a staging PostgreSQL standby from an explicit upstream
+  hosts: "{{ standby_target | default('standby_target_not_set') }}"
+  remote_user: pulsys
+  become: true
+  gather_facts: true
+  # playbooks/utils/ has no group_vars symlink (only playbooks/ does), so load
+  # what this play needs explicitly, like the other utils playbooks.
+  vars_files:
+    - ../../group_vars/all/vault.yml # vault_postgresql_replication_password
+    - ../../group_vars/postgresql/staging.yml
+    - ../../group_vars/postgresql/vault.yml
+  vars:
+    standby_allowed_targets:
+      - lib-postgres-staging2.princeton.edu
+      - lib-postgres-staging3.princeton.edu
+    standby_allowed_upstreams:
+      - lib-postgres-staging1.princeton.edu
+      - lib-postgres-staging3.princeton.edu
+    standby_expected_virtualization: kvm
+    standby_pg_version: "{{ postgres_version | string }}"
+    standby_data_dir: "/var/lib/postgresql/{{ standby_pg_version }}/main"
+    standby_conf_dir: "/etc/postgresql/{{ standby_pg_version }}/main"
+    standby_bin_dir: "/usr/lib/postgresql/{{ standby_pg_version }}/bin"
+    standby_service: "postgresql@{{ standby_pg_version }}-main"
+    # Free space on the target must exceed this multiple of the upstream's
+    # data directory.
+    standby_space_factor: 1.3
+    standby_max_rate: "50M"
+    standby_slot_name: ""
+    # Copy pg_hba.conf from this host before adding replication lines. Debian
+    # keeps pg_hba.conf outside PGDATA, so pg_basebackup does not carry the
+    # application access rules.
+    standby_hba_source: ""
+    # Further IPs allowed to stream from the target (a future cascading standby).
+    standby_replication_peers: []
+    # Ceiling for a package-created, never-used cluster that may be set aside.
+    standby_fresh_cluster_max_mb: 200
+    standby_replication_user: replication
+    standby_replication_password: "{{ vault_postgresql_replication_password }}"
+    standby_stamp: "{{ ansible_facts['date_time']['epoch'] }}"
+    standby_pg_env:
+      LC_ALL: C
+
+  tasks:
+    - name: Require every input
+      ansible.builtin.assert:
+        that:
+          - item is defined
+          - item | string | length > 0
+        fail_msg: "Missing a required -e variable. See the header of this playbook."
+        quiet: true
+      loop:
+        - "{{ standby_target | default('') }}"
+        - "{{ standby_confirm | default('') }}"
+        - "{{ standby_target_ip | default('') }}"
+        - "{{ standby_upstream | default('') }}"
+        - "{{ standby_upstream_ip | default('') }}"
+        - "{{ standby_upstream_role | default('') }}"
+        - "{{ standby_application_name | default('') }}"
+        - "{{ standby_data_mount | default('') }}"
+      loop_control:
+        label: "required input"
+
+    - name: Confirm this run targets exactly the intended host
+      ansible.builtin.assert:
+        that:
+          - ansible_limit is defined
+          - ansible_limit == standby_target
+          - standby_confirm == standby_target
+          - inventory_hostname == standby_target
+          - ansible_play_hosts_all | length == 1
+          - standby_target in standby_allowed_targets
+          - standby_upstream in standby_allowed_upstreams
+          - standby_upstream != standby_target
+          - standby_upstream_role in ['primary', 'standby']
+          - standby_target_ip != standby_upstream_ip
+          - standby_application_name is match('^[a-z0-9_]+$')
+          - standby_slot_name | length == 0 or standby_slot_name is match('^[a-z0-9_]+$')
+        fail_msg: >-
+          Pass --limit {{ standby_target | default('?') }} and
+          -e standby_confirm={{ standby_target | default('?') }}, and use only the
+          staging hosts this playbook allows.
+
+    - name: Confirm the target is the expected Proxmox guest
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['virtualization_type'] == standby_expected_virtualization
+          - ansible_facts['virtualization_role'] == 'guest'
+          - standby_target_ip in ansible_facts['all_ipv4_addresses']
+          - ansible_facts['hostname'] == standby_target.split('.')[0]
+        fail_msg: >-
+          {{ inventory_hostname }} reports virtualization
+          {{ ansible_facts['virtualization_type'] }}, hostname
+          {{ ansible_facts['hostname'] }} and addresses
+          {{ ansible_facts['all_ipv4_addresses'] }}. Expected a
+          {{ standby_expected_virtualization }} guest named
+          {{ standby_target.split('.')[0] }} holding {{ standby_target_ip }}.
+
+    - name: Confirm the postgresql role has already configured the target
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ standby_conf_dir }}/postgresql.conf"
+        - "{{ standby_conf_dir }}/pg_hba.conf"
+        - "{{ standby_bin_dir }}/pg_basebackup"
+      register: standby_prereq_files
+
+    - name: Fail when the postgresql role has not run
+      ansible.builtin.assert:
+        that: standby_prereq_files.results | map(attribute='stat.exists') | min
+        fail_msg: >-
+          Run playbooks/postgresql.yml on {{ inventory_hostname }} first, with
+          -e '{"postgresql_cluster": false}'.
+
+    - name: Read the upstream's addresses
+      ansible.builtin.command: hostname -I
+      delegate_to: "{{ standby_upstream }}"
+      register: standby_upstream_addrs
+      changed_when: false
+      check_mode: false
+
+    - name: Read the upstream's control data
+      ansible.builtin.command: "{{ standby_bin_dir }}/pg_controldata {{ standby_data_dir }}"
+      delegate_to: "{{ standby_upstream }}"
+      environment: "{{ standby_pg_env }}"
+      register: standby_upstream_control
+      changed_when: false
+      check_mode: false
+
+    - name: Read the upstream's role, version and slot
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -XAtq
+          - -F
+          - "|"
+          - -c
+          - >-
+            SELECT pg_is_in_recovery(),
+                   current_setting('server_version_num'),
+                   (SELECT count(*) FROM pg_replication_slots
+                     WHERE slot_name = '{{ standby_slot_name }}')
+      delegate_to: "{{ standby_upstream }}"
+      become: true
+      become_user: postgres
+      register: standby_upstream_state
+      changed_when: false
+      check_mode: false
+
+    - name: Measure the upstream data directory
+      ansible.builtin.command: du -sb {{ standby_data_dir }}
+      delegate_to: "{{ standby_upstream }}"
+      register: standby_upstream_du
+      changed_when: false
+      check_mode: false
+
+    - name: Record upstream facts
+      ansible.builtin.set_fact:
+        standby_upstream_sysid: >-
+          {{ standby_upstream_control.stdout
+             | regex_search('Database system identifier:\s+(\d+)', '\1') | first }}
+        standby_upstream_in_recovery: "{{ standby_upstream_state.stdout.split('|')[0] == 't' }}"
+        standby_upstream_version_num: "{{ standby_upstream_state.stdout.split('|')[1] | int }}"
+        standby_upstream_slot_count: "{{ standby_upstream_state.stdout.split('|')[2] | int }}"
+        standby_upstream_bytes: "{{ standby_upstream_du.stdout.split()[0] | int }}"
+
+    - name: Confirm the upstream is the expected server
+      ansible.builtin.assert:
+        that:
+          - standby_upstream_ip in standby_upstream_addrs.stdout.split()
+          - (standby_upstream_version_num | int) // 10000 == (standby_pg_version | int)
+          - standby_upstream_in_recovery == (standby_upstream_role == 'standby')
+        fail_msg: >-
+          Upstream {{ standby_upstream }} has addresses
+          {{ standby_upstream_addrs.stdout }}, server_version_num
+          {{ standby_upstream_version_num }}, in recovery
+          {{ standby_upstream_in_recovery }}. Expected {{ standby_upstream_ip }},
+          major {{ standby_pg_version }}, role {{ standby_upstream_role }}.
+
+    - name: Find the filesystem that will hold the data directory
+      ansible.builtin.command:
+        argv:
+          - findmnt
+          - --noheadings
+          - --bytes
+          - --output
+          - TARGET,FSTYPE,AVAIL
+          - --target
+          - "{{ standby_data_dir | dirname }}"
+      register: standby_mount
+      changed_when: false
+      check_mode: false
+
+    - name: List the target data directory
+      ansible.builtin.find:
+        paths: "{{ standby_data_dir }}"
+        file_type: any
+        hidden: true
+        recurse: false
+      register: standby_entries
+
+    - name: List the databases in the target data directory
+      ansible.builtin.find:
+        paths: "{{ standby_data_dir }}/base"
+        file_type: directory
+        recurse: false
+      register: standby_base_dirs
+
+    - name: Read the target's control data
+      ansible.builtin.command: "{{ standby_bin_dir }}/pg_controldata {{ standby_data_dir }}"
+      environment: "{{ standby_pg_env }}"
+      register: standby_target_control
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Measure the target data directory
+      ansible.builtin.command: du -sm {{ standby_data_dir }}
+      register: standby_target_du
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Classify the target data directory
+      vars:
+        names: "{{ standby_entries.files | map(attribute='path') | map('basename') | list }}"
+        sysid: >-
+          {{ standby_target_control.stdout
+             | regex_search('Database system identifier:\s+(\d+)', '\1') | default([''], true) | first }}
+        tli: >-
+          {{ standby_target_control.stdout
+             | regex_search('Latest checkpoint.s TimeLineID:\s+(\d+)', '\1') | default([''], true) | first }}
+        size_mb: "{{ (standby_target_du.stdout.split() | first | default('0')) | int }}"
+      ansible.builtin.set_fact:
+        standby_target_sysid: "{{ sysid }}"
+        standby_data_state: >-
+          {%- if names | length == 0 -%}empty
+          {%- elif 'PG_VERSION' in names and 'standby.signal' in names
+                and sysid == standby_upstream_sysid -%}seeded
+          {%- elif 'PG_VERSION' in names
+                and 'standby.signal' not in names
+                and 'recovery.signal' not in names
+                and 'backup_label' not in names
+                and standby_target_control.rc == 0
+                and sysid | length > 0
+                and sysid != standby_upstream_sysid
+                and tli == '1'
+                and standby_base_dirs.files | length == 3
+                and (size_mb | int) <= (standby_fresh_cluster_max_mb | int) -%}fresh
+          {%- else -%}unexpected{%- endif -%}
+
+    - name: Report what was found
+      ansible.builtin.debug:
+        msg: >-
+          {{ standby_target }} data directory is '{{ standby_data_state }}'
+          (target system id '{{ standby_target_sysid }}', upstream
+          {{ standby_upstream_sysid }}). Upstream data is
+          {{ ((standby_upstream_bytes | int) / 1073741824) | round(1) }} GiB.
+
+    - name: Stop on a partial or unexpected data directory
+      ansible.builtin.fail:
+        msg: >-
+          {{ standby_data_dir }} on {{ standby_target }} is neither empty, nor a
+          fresh package cluster, nor a standby of {{ standby_upstream }}. It may
+          be a partial copy or a real cluster. Nothing was changed. Inspect it by
+          hand; see "Recover a failed bootstrap" in the runbook.
+      when: standby_data_state == 'unexpected'
+
+    # A new copy creates the slot, so none may exist yet. An existing copy
+    # streams through the slot its copy created, so it must still be there.
+    - name: Confirm the upstream slot matches the data directory
+      ansible.builtin.assert:
+        that:
+          - >-
+            standby_slot_name | length == 0
+            or (standby_data_state == 'seeded' and (standby_upstream_slot_count | int) == 1)
+            or (standby_data_state != 'seeded' and (standby_upstream_slot_count | int) == 0)
+        fail_msg: >-
+          {{ standby_upstream }} has {{ standby_upstream_slot_count }} slot(s) named
+          '{{ standby_slot_name }}' and the target data directory is
+          '{{ standby_data_state }}'. A new copy needs no existing slot (drop a
+          stale one with the runbook's abort steps); an existing copy needs its
+          slot (if it was dropped, start over with a new copy).
+
+    - name: Confirm the data directory sits on the expected, roomy filesystem
+      vars:
+        standby_mount_fields: "{{ standby_mount.stdout.split() }}"
+      ansible.builtin.assert:
+        that:
+          - standby_mount_fields[0] == standby_data_mount
+          - standby_mount_fields[1] in ['ext4', 'xfs']
+          - (standby_mount_fields[2] | int) > (standby_upstream_bytes | int) * (standby_space_factor | float)
+        fail_msg: >-
+          {{ standby_data_dir | dirname }} is on {{ standby_mount.stdout }}.
+          Expected mount {{ standby_data_mount }} (ext4 or xfs) with more than
+          {{ ((standby_upstream_bytes | int) * (standby_space_factor | float) / 1073741824) | round(1) }}
+          GiB free.
+      # An existing copy already occupies the disk; only a new copy needs room.
+      when: standby_data_state != 'seeded'
+
+    - name: Note that an existing standby of this cluster is not copied again
+      ansible.builtin.debug:
+        msg: >-
+          {{ standby_target }} already holds a standby of {{ standby_upstream }}.
+          Skipping the copy; it will be started if stopped and its streaming
+          verified.
+      when: standby_data_state == 'seeded'
+
+    # Allow replication on the upstream (reload only, never restart)
+    - name: Allow the target to stream from the upstream
+      ansible.builtin.lineinfile:
+        path: "{{ standby_conf_dir }}/pg_hba.conf"
+        # Same text as roles/postgresql/tasks/warm_standby_*.yml so routine
+        # runs see no change later.
+        line: "host  replication      replication {{ standby_target_ip }}/32       md5"
+        backup: true
+      delegate_to: "{{ standby_upstream }}"
+      register: standby_upstream_hba
+
+    - name: Reload the upstream so the new pg_hba.conf line applies
+      ansible.builtin.command: pg_ctlcluster {{ standby_pg_version }} main reload
+      delegate_to: "{{ standby_upstream }}"
+      changed_when: true
+      when: standby_upstream_hba is changed
+
+    - name: Confirm the upstream parsed pg_hba.conf cleanly
+      ansible.builtin.command:
+        argv: [psql, -XAtqc, "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL"]
+      delegate_to: "{{ standby_upstream }}"
+      become: true
+      become_user: postgres
+      register: standby_upstream_hba_errors
+      changed_when: false
+      check_mode: false
+      failed_when: standby_upstream_hba_errors.stdout != '0'
+
+    - name: End a --check run here; everything after this changes the target
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode
+
+    # Prepare and copy: only for an empty or package-fresh data directory.
+    # A 'seeded' directory already holds this cluster and is never touched.
+    - name: Prepare the target and copy the upstream
+      when: standby_data_state in ['empty', 'fresh']
+      block:
+        # Prepare the target
+        - name: Stop PostgreSQL on the target
+          ansible.builtin.service:
+            name: "{{ standby_service }}"
+            state: stopped
+
+        - name: Set aside the package-created cluster
+          ansible.builtin.command:
+            argv:
+              - mv
+              - "{{ standby_data_dir }}"
+              - "{{ standby_data_dir }}.pre-bootstrap-{{ standby_stamp }}"
+            creates: "{{ standby_data_dir }}.pre-bootstrap-{{ standby_stamp }}"
+          when: standby_data_state == 'fresh'
+
+        - name: Ensure an empty data directory owned by postgres
+          ansible.builtin.file:
+            path: "{{ standby_data_dir }}"
+            state: directory
+            owner: postgres
+            group: postgres
+            mode: "0700"
+
+        - name: Copy the application access rules from the current primary
+          ansible.builtin.slurp:
+            src: "{{ standby_conf_dir }}/pg_hba.conf"
+          delegate_to: "{{ standby_hba_source }}"
+          register: standby_source_hba
+          when: standby_hba_source | length > 0
+
+        - name: Install the copied pg_hba.conf on the target
+          ansible.builtin.copy:
+            content: "{{ standby_source_hba.content | b64decode }}"
+            dest: "{{ standby_conf_dir }}/pg_hba.conf"
+            owner: postgres
+            group: postgres
+            mode: "0640"
+            backup: true
+          when: standby_hba_source | length > 0
+
+        - name: Allow replication between cluster members on the target
+          ansible.builtin.lineinfile:
+            path: "{{ standby_conf_dir }}/pg_hba.conf"
+            line: "host  replication      replication {{ item }}/32       md5"
+          loop: "{{ ([standby_upstream_ip, standby_target_ip] + standby_replication_peers) | unique }}"
+
+        # Copy
+        - name: Copy the upstream with pg_basebackup (writes standby.signal)
+          ansible.builtin.command:
+            argv: >-
+              {{ [standby_bin_dir ~ '/pg_basebackup',
+                  '--pgdata=' ~ standby_data_dir,
+                  '--wal-method=stream',
+                  '--write-recovery-conf',
+                  '--checkpoint=spread',
+                  '--max-rate=' ~ standby_max_rate,
+                  '--no-password',
+                  '--verbose',
+                  '--dbname=hostaddr=' ~ standby_upstream_ip ~ ' port=5432 user='
+                    ~ standby_replication_user ~ ' application_name=' ~ standby_application_name]
+                 + (['--create-slot', '--slot=' ~ standby_slot_name] if standby_slot_name | length > 0 else []) }}
+          environment:
+            PGPASSWORD: "{{ standby_replication_password }}"
+          become: true
+          become_user: postgres
+          async: 172800
+          poll: 60
+          no_log: true
+          changed_when: true
+          register: standby_basebackup
+
+    - name: Read the copied control data
+      ansible.builtin.command: "{{ standby_bin_dir }}/pg_controldata {{ standby_data_dir }}"
+      environment: "{{ standby_pg_env }}"
+      register: standby_copied_control
+      changed_when: false
+
+    - name: Check for standby.signal
+      ansible.builtin.stat:
+        path: "{{ standby_data_dir }}/standby.signal"
+      register: standby_signal
+
+    # Extract in a template, not in the assert: a bare conditional reads
+    # the '\1' group reference differently and regex_search rejects it.
+    - name: Record the copied system identifier
+      ansible.builtin.set_fact:
+        standby_copied_sysid: >-
+          {{ standby_copied_control.stdout
+             | regex_search('Database system identifier:\s+(\d+)', '\1') | default([''], true) | first }}
+
+    - name: Confirm the copy is a standby of the upstream cluster
+      ansible.builtin.assert:
+        that:
+          - standby_signal.stat.exists
+          - standby_copied_sysid | length > 0
+          - standby_copied_sysid == standby_upstream_sysid
+        fail_msg: >-
+          The copy in {{ standby_data_dir }} is not a standby of
+          {{ standby_upstream }}. Do not start it; see the runbook.
+
+    # Start and verify
+    - name: Start the standby
+      ansible.builtin.service:
+        name: "{{ standby_service }}"
+        state: started
+
+    - name: Wait for the standby to stream from the upstream
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -XAtq
+          - -c
+          - >-
+            SELECT pg_is_in_recovery()::text || '|' ||
+                   coalesce((SELECT status FROM pg_stat_wal_receiver), 'none')
+      become: true
+      become_user: postgres
+      register: standby_stream
+      changed_when: false
+      retries: 30
+      delay: 10
+      until: standby_stream.stdout == 'true|streaming'
+
+    - name: Confirm the upstream sees this standby
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -XAtq
+          - -F
+          - "|"
+          - -c
+          - >-
+            SELECT client_addr, state, sync_state FROM pg_stat_replication
+             WHERE application_name = '{{ standby_application_name }}'
+      delegate_to: "{{ standby_upstream }}"
+      become: true
+      become_user: postgres
+      register: standby_upstream_view
+      changed_when: false
+      failed_when: (standby_target_ip ~ '|streaming|') not in standby_upstream_view.stdout
+
+    - name: Summarise
+      ansible.builtin.debug:
+        msg: >-
+          {{ standby_target }} is streaming from {{ standby_upstream }}
+          ({{ standby_upstream_ip }}) as {{ standby_application_name }}:
+          {{ standby_upstream_view.stdout }}. Slot:
+          {{ standby_slot_name if standby_slot_name | length > 0 else 'none' }}.

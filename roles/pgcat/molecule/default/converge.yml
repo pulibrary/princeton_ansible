@@ -1,0 +1,25 @@
+---
+- name: Converge
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    running_on_server: false
+  tasks:
+    - name: "Include pgcat"
+      ansible.builtin.include_role:
+        name: pgcat
+
+    # Test-only: keep the rendered file so verify.yml can inspect it.
+    - name: Save rendered config for verification
+      ansible.builtin.copy:
+        content: "{{ pgcat_config_toml }}"
+        dest: /tmp/pgcat.toml
+        mode: "0600"
+      no_log: true
+
+    - name: Save values handed to nomad_app
+      ansible.builtin.copy:
+        content: "{{ {'checksum': pgcat_config_checksum, 'instance_count': pgcat_instance_count | int} | to_nice_json }}"
+        dest: /tmp/pgcat-nomad.json
+        mode: "0600"

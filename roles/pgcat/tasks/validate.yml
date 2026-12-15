@@ -1,0 +1,116 @@
+---
+# Input checks. These run before anything is rendered or sent to Nomad, and
+# none of them print secret values.
+- name: PgCat | Validate | admin credentials are set
+  ansible.builtin.assert:
+    that:
+      - pgcat_admin_username | length > 0
+      - pgcat_admin_password | length >= 16
+      - pgcat_admin_password not in ['admin', 'admin_pass']
+    fail_msg: >-
+      pgcat_admin_password must come from vault and be at least 16 characters.
+    quiet: true
+  no_log: true
+
+- name: PgCat | Validate | instance count and timeouts are sane
+  ansible.builtin.assert:
+    that:
+      - pgcat_instance_count | int >= 1
+      - pgcat_shutdown_timeout_ms | int < 30000
+      - pgcat_pool_defaults.pool_mode in ['session', 'transaction']
+    fail_msg: >-
+      pgcat_instance_count must be >= 1, pgcat_shutdown_timeout_ms must stay
+      below the 30s Nomad kill timeout, and pool_mode must be session or
+      transaction.
+    quiet: true
+
+- name: PgCat | Validate | at least one pool is defined
+  ansible.builtin.assert:
+    that:
+      - pgcat_pools | length > 0
+    fail_msg: "pgcat_pools is empty; PgCat would accept no connections."
+    quiet: true
+
+- name: PgCat | Validate | upstreams
+  ansible.builtin.assert:
+    that:
+      - item.value.host is defined
+      - item.value.host | length > 0
+      - (item.value.port | default(5432) | int) > 0
+      - item.value.max_server_connections is defined
+      - item.value.max_server_connections | int > 0
+    fail_msg: "Upstream {{ item.key }} needs host, port and max_server_connections."
+    quiet: true
+  loop: "{{ pgcat_upstreams | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+- name: PgCat | Validate | pool names are unique
+  ansible.builtin.assert:
+    that:
+      - pgcat_pools | map(attribute='name') | unique | length == pgcat_pools | length
+    fail_msg: "Two pools share a name; clients pick a pool by database name."
+    quiet: true
+
+- name: PgCat | Validate | pools
+  ansible.builtin.assert:
+    that:
+      - item.name is match('^[A-Za-z0-9_.-]+$')
+      - item.name not in ['pgcat', 'pgbouncer']
+      - item.database is defined and item.database | length > 0
+      - item.upstream in pgcat_upstreams
+      - (item.pool_mode | default(pgcat_pool_defaults.pool_mode)) in ['session', 'transaction']
+      - item.users is defined and item.users | length > 0
+      - item.users | map(attribute='username') | unique | length == item.users | length
+    fail_msg: >-
+      Pool {{ item.name | default('?') }}: needs a name (not pgcat/pgbouncer,
+      which are PgCat's admin databases), a database, an upstream defined in
+      pgcat_upstreams, a valid pool_mode, and at least one user with a unique
+      username.
+    quiet: true
+  loop: "{{ pgcat_pools }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+
+- name: PgCat | Validate | pool users
+  ansible.builtin.assert:
+    that:
+      - item.1.username is defined and item.1.username | length > 0
+      - item.1.password is defined and item.1.password | length > 0
+      - (item.1.server_username is defined) == (item.1.server_password is defined)
+      - (item.1.pool_size | default(pgcat_pool_defaults.pool_size) | int) >= 1
+      - >-
+        (item.1.min_pool_size | default(pgcat_pool_defaults.min_pool_size) | int)
+        <= (item.1.pool_size | default(pgcat_pool_defaults.pool_size) | int)
+    fail_msg: >-
+      Pool {{ item.0.name }}, user {{ item.1.username | default('?') }}: needs
+      a password, pool_size >= 1, min_pool_size <= pool_size, and
+      server_username/server_password set together.
+    quiet: true
+  loop: "{{ pgcat_pools | subelements('users') }}"
+  loop_control:
+    label: "{{ item.0.name }}/{{ item.1.username | default('?') }}"
+  no_log: true
+
+# Every allocation opens its own pool, so the upstream sees
+# sum(pool_size) * pgcat_instance_count connections at worst.
+- name: PgCat | Validate | upstream connection budget
+  ansible.builtin.assert:
+    that:
+      - pgcat_upstream_demand | int <= item.value.max_server_connections | int
+    fail_msg: >-
+      Upstream {{ item.key }}: pools may open {{ pgcat_upstream_demand }}
+      connections ({{ pgcat_instance_count }} allocations), above
+      max_server_connections={{ item.value.max_server_connections }}.
+    success_msg: >-
+      Upstream {{ item.key }}: {{ pgcat_upstream_demand }} of
+      {{ item.value.max_server_connections }} connections budgeted.
+  vars:
+    pgcat_upstream_demand: >-
+      {{ (pgcat_pools | selectattr('upstream', 'equalto', item.key)
+          | map(attribute='users') | flatten
+          | map(attribute='pool_size', default=pgcat_pool_defaults.pool_size)
+          | map('int') | sum) * (pgcat_instance_count | int) }}
+  loop: "{{ pgcat_upstreams | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"

@@ -1,0 +1,35 @@
+---
+# Renders pgcat.toml with the role exactly as a deploy would, without touching
+# Nomad (running_on_server: false). Used by tests/integration.sh.
+#   ansible-playbook roles/pgcat/tests/render.yml -e pgcat_render_dest=/path/pgcat.toml
+- name: Render pgcat.toml for local testing
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    running_on_server: false
+    pgcat_admin_password: "integration-admin-password"
+    pgcat_instance_count: 1
+    pgcat_upstreams:
+      primary:
+        host: "pgcat-it-postgres"
+        port: 5432
+        max_server_connections: 10
+    pgcat_pools:
+      - name: "pgcat_smoke"
+        database: "postgres"
+        upstream: "primary"
+        users:
+          - username: "pgcat_smoke"
+            password: "smoke-password"
+            pool_size: 2
+  tasks:
+    - name: Run the pgcat role
+      ansible.builtin.include_role:
+        name: pgcat
+
+    - name: Write the rendered config
+      ansible.builtin.copy:
+        content: "{{ pgcat_config_toml }}"
+        dest: "{{ pgcat_render_dest }}"
+        mode: "0644"
