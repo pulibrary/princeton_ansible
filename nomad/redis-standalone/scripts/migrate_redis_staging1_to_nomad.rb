@@ -553,7 +553,7 @@ module RedisMigrate
         @log.warn("#{from.name} stays paused for the rest of #{@o[:pause_ms]} ms and then accepts writes that will " \
                   "NOT reach #{to.name}. Flip the apps now.")
       end
-      @log.info("NEXT: flip the apps to #{to_ep.host} (see the runbook)")
+      @log.info("NEXT: point the apps at #{to_ep.replica_host} (see the runbook)")
       cmd_verify
     end
 
