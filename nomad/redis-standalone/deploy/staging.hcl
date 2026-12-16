@@ -117,9 +117,17 @@ job "redis-standalone-staging" {
         appendonly yes
         appendfsync everysec
         save 3600 1 300 100 60 10000
+        # Stay under the 2048 MB task limit so Redis refuses writes instead of
+        # the container being OOM-killed. Sidekiq needs noeviction: evicting
+        # keys would silently drop queued jobs.
+        maxmemory 1536mb
+        maxmemory-policy noeviction
         EOF
       }
 
+      # No password, matching lib-redis-staging1: the apps moving here
+      # (bibdata, dpul, orangelight, pulfalight) can't send one yet. Turn the
+      # password back on once they support *_REDIS_PASSWORD.
       template {
         destination = "local/redis-users.acl"
         change_mode = "restart"
@@ -127,21 +135,7 @@ job "redis-standalone-staging" {
         gid = 1000999
         perms = "0640"
         data = <<EOF
-        {{- with nomadVar "nomad/jobs/redis-standalone-staging" }}
-        user default on >{{ .REDIS_PASSWORD }} ~* &* +@all
-        {{- end }}
-        EOF
-      }
-
-      # Lets the health check's redis-cli authenticate.
-      template {
-        destination = "${NOMAD_SECRETS_DIR}/env.vars"
-        env = true
-        change_mode = "restart"
-        data = <<EOF
-        {{- with nomadVar "nomad/jobs/redis-standalone-staging" -}}
-        REDISCLI_AUTH={{ .REDIS_PASSWORD }}
-        {{- end -}}
+        user default on nopass ~* &* +@all
         EOF
       }
 
