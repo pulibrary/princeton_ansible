@@ -19,7 +19,8 @@ Nomad-hosted Redis (`redis-standalone-staging` on
 | orangelight dedupe | `orangelight_dedupe` | 9 | `OL_REDIS_HOST`, `OL_REDIS_DB` | `sidekiq` |
 | pulfalight | `pulfalight_staging` | 4 | `PULFALIGHT_REDIS_URL`, `PULFALIGHT_REDIS_DB` | `pulfalight-workers` |
 
-None of them use pub/sub or streams. All use Sidekiq (blocking fetch), which
+None use streams. bibdata and dpul (Sidekiq Pro) also hold SUBSCRIBE connections;
+they carry nothing durable and reconnect on restart. All use Sidekiq (blocking fetch), which
 reads its Redis URL once at boot, so every app is restarted. Queued and retrying
 jobs are ordinary keys and move with the data. Orangelight also stores
 MiniProfiler results in the same db.
