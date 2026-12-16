@@ -5,7 +5,7 @@
 # with as little write downtime as possible. Ruby standard library only; run it
 # with the devbox Ruby:
 #
-#   devbox run -- ruby scripts/migrate_redis_staging1_to_nomad.rb --help
+#   devbox run -- ruby nomad/redis-standalone/scripts/migrate_redis_staging1_to_nomad.rb --help
 #
 # Every subcommand is a dry run unless --execute is given. A dry run still
 # connects and runs read-only commands (INFO, DBSIZE, SCAN, RANDOMKEY, TYPE,

@@ -4,7 +4,7 @@ Move every staging app that uses `lib-redis-staging1.princeton.edu` to the
 Nomad-hosted Redis (`redis-standalone-staging` on
 `nomad-redis-client-staging1.lib.princeton.edu:6379`).
 
-- Script: `scripts/migrate_redis_staging1_to_nomad.rb` (Ruby, stdlib only; dry
+- Script: `nomad/redis-standalone/scripts/migrate_redis_staging1_to_nomad.rb` (Ruby, stdlib only; dry
   run unless `--execute`)
 - Job: `nomad/redis-standalone/deploy/staging.hcl`
 - The switch: `staging_central_redis_host` in `group_vars/all/vars.yml`
@@ -59,7 +59,7 @@ One person can do all three on staging, but do the steps in order.
 Every script command below runs from the repo root as:
 
 ```sh
-M="devbox run -- ruby scripts/migrate_redis_staging1_to_nomad.rb --log redis-migration.log"
+M="devbox run -- ruby nomad/redis-standalone/scripts/migrate_redis_staging1_to_nomad.rb --log redis-migration.log"
 ```
 
 Neither server has a password today. If one gets one, export

@@ -38,4 +38,4 @@ because evicting Sidekiq keys would drop jobs. Raise both limits together.
 ## Migrating from lib-redis-staging1
 
 See `docs/runbook-redis-staging1-to-nomad.md` and
-`scripts/migrate_redis_staging1_to_nomad.rb`.
+`nomad/redis-standalone/scripts/migrate_redis_staging1_to_nomad.rb`.
