@@ -1,0 +1,113 @@
+---
+- name: Verify
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    running_on_server: false
+  tasks:
+    - name: Read rendered config
+      ansible.builtin.slurp:
+        src: /tmp/pgcat.toml
+      register: pgcat_rendered
+      no_log: true
+
+    - name: Read values handed to nomad_app
+      ansible.builtin.slurp:
+        src: /tmp/pgcat-nomad.json
+      register: pgcat_nomad_raw
+
+    - name: Parse rendered config on the controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "-I"
+          - "-c"
+          - "import json,sys,tomllib; print(json.dumps(tomllib.loads(sys.stdin.read())))"
+        stdin: "{{ pgcat_rendered.content | b64decode }}"
+      register: pgcat_parsed_raw
+      changed_when: false
+      no_log: true
+
+    - name: Rendered config matches the inputs
+      vars:
+        cfg: "{{ pgcat_parsed_raw.stdout | from_json }}"
+        nomad: "{{ pgcat_nomad_raw.content | b64decode | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - cfg.general.port == 6432
+          - cfg.general.admin_username == 'pgcat_admin'
+          - cfg.general.shutdown_timeout < 30000
+          - cfg.general.validate_config
+          - "'autoreload' not in cfg.general"
+          - cfg.pools | length == 2
+          - cfg.pools.pgcat_smoke.pool_mode == 'session'
+          - cfg.pools.pgcat_smoke.default_role == 'primary'
+          - not cfg.pools.pgcat_smoke.query_parser_enabled
+          - cfg.pools.pgcat_smoke.users['0'].password == 'smoke"pass\\word'
+          - cfg.pools.pgcat_smoke.users['0'].pool_size == 2
+          - cfg.pools.pgcat_smoke.shards['0'].database == 'postgres'
+          - cfg.pools.pgcat_smoke.shards['0'].servers == [['postgres.example.test', 5432, 'primary']]
+          - cfg.pools.app_staging.pool_mode == 'transaction'
+          - cfg.pools.app_staging.users['0'].min_pool_size == 1
+          - cfg.pools.app_staging.users['0'].statement_timeout == 30000
+          - nomad.instance_count == 2
+          - nomad.checksum is match('^[0-9a-f]{16}$')
+      no_log: true
+
+    # Negative cases: each must be rejected before anything reaches Nomad.
+    - name: Over-budget pools are rejected
+      block:
+        - name: Run pgcat with pools above max_server_connections
+          ansible.builtin.include_role:
+            name: pgcat
+          vars:
+            pgcat_instance_count: 3
+            pgcat_upstreams:
+              primary: {host: "postgres.example.test", max_server_connections: 10}
+        - name: Should not get here
+          ansible.builtin.fail:
+            msg: "connection budget was not enforced"
+      rescue:
+        - name: Budget failure was the reason
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search('connection budget')
+
+    - name: Missing admin password is rejected
+      block:
+        - name: Run pgcat without an admin password
+          ansible.builtin.include_role:
+            name: pgcat
+          vars:
+            pgcat_admin_password: "admin_pass"
+        - name: Should not get here
+          ansible.builtin.fail:
+            msg: "default admin password was accepted"
+      rescue:
+        - name: Admin password failure was the reason
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search('admin credentials')
+
+    - name: Unknown upstream is rejected
+      block:
+        - name: Run pgcat with a pool pointing at an undefined upstream
+          ansible.builtin.include_role:
+            name: pgcat
+          vars:
+            pgcat_pools:
+              - name: "orphan"
+                database: "orphan"
+                upstream: "replica"
+                users: [{username: "u", password: "p"}]
+        - name: Should not get here
+          ansible.builtin.fail:
+            msg: "undefined upstream was accepted"
+      rescue:
+        - name: Pool validation was the reason
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search('Validate \| pools')

@@ -1,0 +1,66 @@
+{#- Strings go through to_json: a JSON string is a valid TOML basic string,
+    so passwords with quotes or backslashes cannot break the file. -#}
+# {{ ansible_managed }}
+# PgCat {{ pgcat_job_name }}. Rendered by roles/pgcat, stored in the Nomad
+# Variable nomad/jobs/{{ pgcat_nomad_var_name }}. Do not edit by hand.
+
+[general]
+host = "0.0.0.0"
+port = {{ pgcat_listen_port | int }}
+enable_prometheus_exporter = true
+prometheus_exporter_port = {{ pgcat_prometheus_exporter_port | int }}
+worker_threads = {{ pgcat_worker_threads | int }}
+connect_timeout = {{ pgcat_connect_timeout_ms | int }}
+idle_timeout = {{ pgcat_idle_timeout_ms | int }}
+server_lifetime = {{ pgcat_server_lifetime_ms | int }}
+idle_client_in_transaction_timeout = {{ pgcat_idle_client_in_transaction_timeout_ms | int }}
+healthcheck_timeout = {{ pgcat_healthcheck_timeout_ms | int }}
+healthcheck_delay = {{ pgcat_healthcheck_delay_ms | int }}
+shutdown_timeout = {{ pgcat_shutdown_timeout_ms | int }}
+ban_time = {{ pgcat_ban_time_s | int }}
+log_client_connections = {{ pgcat_log_client_connections | bool | lower }}
+log_client_disconnections = {{ pgcat_log_client_disconnections | bool | lower }}
+tcp_keepalives_idle = {{ pgcat_tcp_keepalives_idle | int }}
+tcp_keepalives_count = {{ pgcat_tcp_keepalives_count | int }}
+tcp_keepalives_interval = {{ pgcat_tcp_keepalives_interval | int }}
+server_tls = {{ pgcat_server_tls | bool | lower }}
+verify_server_certificate = {{ pgcat_verify_server_certificate | bool | lower }}
+validate_config = {{ pgcat_validate_config | bool | lower }}
+{% if pgcat_autoreload_ms | int > 0 %}
+autoreload = {{ pgcat_autoreload_ms | int }}
+{% endif %}
+admin_username = {{ pgcat_admin_username | to_json }}
+admin_password = {{ pgcat_admin_password | to_json }}
+{% for pool in pgcat_pools %}
+{%   set upstream = pgcat_upstreams[pool.upstream] %}
+
+[pools.{{ pool.name | to_json }}]
+pool_mode = {{ pool.pool_mode | default(pgcat_pool_defaults.pool_mode) | to_json }}
+# Single primary, no replicas: every query goes to the primary and nothing
+# is parsed or split.
+default_role = "primary"
+load_balancing_mode = "random"
+query_parser_enabled = false
+query_parser_read_write_splitting = false
+primary_reads_enabled = true
+prepared_statements_cache_size = 0
+connect_timeout = {{ pool.connect_timeout_ms | default(pgcat_pool_defaults.connect_timeout_ms) | int }}
+idle_timeout = {{ pool.idle_timeout_ms | default(pgcat_pool_defaults.idle_timeout_ms) | int }}
+{%   for user in pool.users %}
+
+[pools.{{ pool.name | to_json }}.users.{{ loop.index0 }}]
+username = {{ user.username | to_json }}
+password = {{ user.password | to_json }}
+{%     if user.server_username is defined %}
+server_username = {{ user.server_username | to_json }}
+server_password = {{ user.server_password | to_json }}
+{%     endif %}
+pool_size = {{ user.pool_size | default(pgcat_pool_defaults.pool_size) | int }}
+min_pool_size = {{ user.min_pool_size | default(pgcat_pool_defaults.min_pool_size) | int }}
+statement_timeout = {{ user.statement_timeout_ms | default(pgcat_pool_defaults.statement_timeout_ms) | int }}
+{%   endfor %}
+
+[pools.{{ pool.name | to_json }}.shards.0]
+database = {{ pool.database | to_json }}
+servers = [[{{ upstream.host | to_json }}, {{ upstream.port | default(5432) | int }}, "primary"]]
+{% endfor %}
