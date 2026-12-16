@@ -136,6 +136,19 @@ otel_receivers:
       load: {}
       memory: {}
       network: {}
+      # Per-process open file descriptors for Passenger workers and Sidekiq,
+      # to catch fd leaks before they hit the 1024 limit (i8133).
+      process:
+        include:
+          names: ["ruby"]
+          match_type: strict
+        mute_process_name_error: true
+        mute_process_exe_error: true
+        mute_process_io_error: true
+        mute_process_user_error: true
+        metrics:
+          process.open_file_descriptors:
+            enabled: true
 
 otel_processors:
   batch:
