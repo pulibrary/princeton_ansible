@@ -8,9 +8,10 @@
 #
 #   ansible-playbook playbooks/proxmox_qnetd.yml
 #
-# This installs corosync-qnetd, lets root log in with a key from the cluster
-# nodes only (needed by `pvecm qdevice setup`), and opens TCP 5403 to those
-# nodes. Then, from any one cluster node:
+# This installs corosync-qnetd, lets root log in with a key only from the
+# cluster nodes listed in group_vars/proxmox_qnetd/<runtime_env>.yml (needed
+# by `pvecm qdevice setup`), and opens TCP 5403 to those nodes. Then, from any
+# one cluster node:
 #
 #   sudo pvecm qdevice setup <witness address>
 #   sudo pvecm status      # Flags: Quorate Qdevice
@@ -20,28 +21,17 @@
   become: true
   vars_files:
     - ../group_vars/proxmox_qnetd/common.yml
+    - ../group_vars/proxmox_qnetd/{{ runtime_env | default('staging') }}.yml
     - ../group_vars/all/vars.yml
-  vars:
-    proxmox_qnetd_cluster_group: proxmox_servers_{{ runtime_env | default('staging') }}
 
   pre_tasks:
-    # Resolve every node of the cluster this witness serves, so root ssh and
-    # the qnetd port are open to exactly those addresses. rc 2 means a name
-    # did not resolve; the rest are still used.
-    - name: Resolve the Proxmox node addresses
-      ansible.builtin.command:
-        argv: "{{ ['getent', 'ahostsv4'] + groups[proxmox_qnetd_cluster_group] | default([]) }}"
-      register: proxmox_qnetd_peers
-      changed_when: false
-      failed_when: proxmox_qnetd_peers.rc not in [0, 2]
-
     - name: Refuse to run without any node addresses
       ansible.builtin.assert:
         that:
           - proxmox_qnetd_peer_addresses | length > 0
         fail_msg: >-
-          No addresses resolved for {{ proxmox_qnetd_cluster_group }}; root
-          logins and port {{ proxmox_qnetd_port }} would be open to nobody.
+          proxmox_qnetd_peer_addresses is empty; root logins and port
+          {{ proxmox_qnetd_port }} would be open to nobody.
 
     - name: Install corosync-qnetd
       ansible.builtin.apt:
