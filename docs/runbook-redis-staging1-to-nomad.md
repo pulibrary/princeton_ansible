@@ -56,10 +56,12 @@ milliseconds; the per-app window is however long its redeploy takes.
 
 One person can do all three on staging, but do the steps in order.
 
-Every script command below runs from the repo root as:
+Every script command below runs from the repo root through this shell function
+(works in zsh and bash; a plain `M="..."` variable does not split into words in
+zsh):
 
 ```sh
-M="devbox run -- ruby nomad/redis-standalone/scripts/migrate_redis_staging1_to_nomad.rb --log redis-migration.log"
+mig() { devbox run -- ruby nomad/redis-standalone/scripts/migrate_redis_staging1_to_nomad.rb --log redis-migration.log "$@"; }
 ```
 
 Neither server has a password today. If one gets one, export
@@ -106,12 +108,12 @@ Neither server has a password today. If one gets one, export
    ```
 
    Every host must answer `PONG`.
-4. Run `$M preflight`. It must end with `preflight passed`. Read the client list
+4. Run `mig preflight`. It must end with `preflight passed`. Read the client list
    it prints for staging1: every IP should belong to one of the apps above.
    Anything else is an unknown client that this runbook doesn't cover. Find it
    before going further.
-5. Start replication and leave it running: `$M sync`, read the dry-run plan,
-   then `$M sync --execute`. It waits for the link and then runs `verify`.
+5. Start replication and leave it running: `mig sync`, read the dry-run plan,
+   then `mig sync --execute`. It waits for the link and then runs `verify`.
 6. Merge (do not deploy) the branch up to and including the
    `staging_central_redis_host` refactor. The flip commit stays out until the
    cutover.
@@ -119,22 +121,22 @@ Neither server has a password today. If one gets one, export
 
 ## T-1 hour
 
-1. `$M verify` must pass. If the Nomad task restarted since T-1 day, verify
-   reports both servers as masters. Run `$M sync --execute --force` to start
+1. `mig verify` must pass. If the Nomad task restarted since T-1 day, verify
+   reports both servers as masters. Run `mig sync --execute --force` to start
    again; the target holds only replicated data at this point, so `--force` is
    safe.
 2. Note the baseline: error rates for each app in SigNoz, Sidekiq Busy/Enqueued/
    Retries in each app's `/sidekiq`, and `redis-cli -h
    lib-redis-staging1.princeton.edu info stats | grep instantaneous_ops`.
 3. Make sure no one is deploying the five apps during the window.
-4. `$M cutover` (dry run) shows the exact steps. It must say `replication link up`.
+4. `mig cutover` (dry run) shows the exact steps. It must say `replication link up`.
 
 ## Cutover
 
 | # | Who | Step |
 |---|---|---|
 | 1 | Deployer | Quiet all workers so they finish running jobs and start no new ones (see below). Wait until Busy is 0 in each `/sidekiq`, or 5 minutes. |
-| 2 | Operator | `$M cutover --execute`. It must log `target is now the master`, `reverse replication ... is up` and `verify passed`. The pause cap is `--pause-ms 30000`; the real pause is logged in ms. |
+| 2 | Operator | `mig cutover --execute`. It must log `target is now the master`, `reverse replication ... is up` and `verify passed`. The pause cap is `--pause-ms 30000`; the real pause is logged in ms. |
 | 3 | Deployer | Deploy the flip commit to all apps at once (see below). Each playbook rewrites the env and restarts Passenger. |
 | 4 | Deployer | Restart the workers so they come back un-quieted on nomad-redis (see below). |
 | 5 | Watcher | Run the checks under Validation. |
@@ -169,7 +171,7 @@ ansible-playbook playbooks/pulfalight.yml
 
 Within 15 minutes of the cutover:
 
-- `$M verify` passes (it now checks nomad-redis -> staging1 replication).
+- `mig verify` passes (it now checks nomad-redis -> staging1 replication).
 - Each app's env points at nomad-redis:
   `ansible <group> -i inventory/all_projects -b -m ansible.builtin.shell -a 'grep -h REDIS /home/deploy/app_configs/*'`
   (the `ruby_app` role writes the env there).
@@ -190,7 +192,7 @@ Within 15 minutes of the cutover:
 
   `redis-cli -h lib-redis-staging1.princeton.edu monitor` (stop with Ctrl-C after
   about 30 s) should show only the replication stream from nomad-redis, with no
-  commands from app IPs. `$M preflight` prints the same client breakdown with
+  commands from app IPs. `mig preflight` prints the same client breakdown with
   reverse DNS.
 - `redis-cli -h nomad-redis-client-staging1.lib.princeton.edu info memory` shows
   `used_memory` well under `maxmemory` (1.5 GB).
@@ -201,19 +203,19 @@ Within 15 minutes of the cutover:
 
 - An app can't connect to nomad-redis, or errors stay above the baseline for 10 minutes.
 - nomad-redis logs `OOM command not allowed`, or its Nomad allocation restarts repeatedly.
-- `$M verify` fails and the cause is not understood.
+- `mig verify` fails and the cause is not understood.
 
 **Lossless rollback** (staging1 still replicates nomad-redis):
 
 1. Deployer: quiet the workers (as above).
-2. Operator: `$M rollback`, then `$M rollback --execute`. It is the same switch in
+2. Operator: `mig rollback`, then `mig rollback --execute`. It is the same switch in
    the other direction: pause writes on nomad-redis, wait for staging1 to catch
    up, promote staging1, make nomad-redis replicate it, and unpause.
 3. Deployer: `git revert` the flip commit (or switch to a branch without it),
    re-run the same playbooks, and restart the workers.
 4. Watcher: run the validation checks with the hosts swapped.
 
-You are back in the T-1 hour state and can try again later with `$M cutover --execute`.
+You are back in the T-1 hour state and can try again later with `mig cutover --execute`.
 
 **Rollback that loses data.** If reverse replication is down, staging1 is
 missing whatever was written to nomad-redis after the cutover: new jobs, job
@@ -221,18 +223,18 @@ state, sessions. Reverse replication can be down because staging1 restarted
 (its replica role isn't in `redis.conf`), because the cutover ran with
 `--no-reverse` or `--mode copy`, or because the link broke. The script refuses
 unless you add `--accept-data-loss`. Before running it, consider copying the
-missing data back with `$M sync --mode copy --source <nomad> --target <staging1>`
+missing data back with `mig sync --mode copy --source <nomad> --target <staging1>`
 while the apps are quiet.
 
 ## Fallback: copy mode
 
 Use this only if replication can't work (for example, nomad-redis can't open a
-connection to staging1). `$M sync --mode copy --execute` bulk-copies every db
-with DUMP/RESTORE REPLACE, keeping TTLs. At cutover, `$M cutover --mode copy
+connection to staging1). `mig sync --mode copy --execute` bulk-copies every db
+with DUMP/RESTORE REPLACE, keeping TTLs. At cutover, `mig cutover --mode copy
 --execute --pause-ms 60000` pauses writes on staging1, copies everything again,
 deletes keys that exist only on nomad-redis, compares DBSIZE, and then sets up
 reverse replication. The pause lasts as long as the copy, which was tens of ms
-for about 300 keys in testing. Run `$M sync --mode copy --execute` first to time
+for about 300 keys in testing. Run `mig sync --mode copy --execute` first to time
 it, and set `--pause-ms` well above that.
 
 ## Decommission lib-redis-staging1
