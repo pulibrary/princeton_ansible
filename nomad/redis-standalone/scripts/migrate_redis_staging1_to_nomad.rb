@@ -853,6 +853,10 @@ module RedisMigrate
       ttl_tolerance_ms: 5_000, batch: 500, max_compare_elements: 100_000,
       reverse: true, force: false, accept_data_loss: false, log: ENV.fetch('MIGRATE_LOG', nil)
     }
+    # The replica address defaults to the connect address, unless it was given
+    # with --*-replica-addr or *_REPLICA_ADDR (in any order). Use that when you
+    # connect through an SSH tunnel: the servers replicate directly.
+    replica_given = { source: ENV.key?('SOURCE_REPLICA_ADDR'), target: ENV.key?('TARGET_REPLICA_ADDR') }
     parser = OptionParser.new do |op|
       op.banner = "Usage: #{File.basename($PROGRAM_NAME)} [options] {#{COMMANDS.join('|')}}"
       op.separator ''
@@ -862,17 +866,17 @@ module RedisMigrate
       op.separator ''
       op.on('--source HOST[:PORT]', 'default lib-redis-staging1.princeton.edu:6379') do |v|
         o[:source].host, o[:source].port = parse_addr(v, 6379)
-        o[:source].replica_host, o[:source].replica_port = o[:source].host, o[:source].port
       end
       op.on('--target HOST[:PORT]', 'default nomad-redis-client-staging1.lib.princeton.edu:6379') do |v|
         o[:target].host, o[:target].port = parse_addr(v, 6379)
-        o[:target].replica_host, o[:target].replica_port = o[:target].host, o[:target].port
       end
       op.on('--source-replica-addr HOST[:PORT]', 'address the target uses to replicate from the source') do |v|
-        o[:source].replica_host, o[:source].replica_port = parse_addr(v, o[:source].port)
+        o[:source].replica_host, o[:source].replica_port = parse_addr(v, 6379)
+        replica_given[:source] = true
       end
       op.on('--target-replica-addr HOST[:PORT]', 'address the source uses to replicate from the target') do |v|
-        o[:target].replica_host, o[:target].replica_port = parse_addr(v, o[:target].port)
+        o[:target].replica_host, o[:target].replica_port = parse_addr(v, 6379)
+        replica_given[:target] = true
       end
       op.on('--source-tls', 'TLS to the source') { o[:source].tls = true }
       op.on('--target-tls', 'TLS to the target') { o[:target].tls = true }
@@ -896,6 +900,12 @@ module RedisMigrate
       end
     end
     rest = parser.parse(argv)
+    %i[source target].each do |side|
+      next if replica_given[side]
+
+      o[side].replica_host = o[side].host
+      o[side].replica_port = o[side].port
+    end
     command = rest.shift
     unless COMMANDS.include?(command) && rest.empty?
       warn parser

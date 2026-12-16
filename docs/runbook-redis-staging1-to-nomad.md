@@ -64,6 +64,25 @@ zsh):
 mig() { devbox run -- ruby nomad/redis-standalone/scripts/migrate_redis_staging1_to_nomad.rb --log redis-migration.log "$@"; }
 ```
 
+A laptop on VPN can't reach either Redis directly. Staging1 allows only Libnet
+and LibNetPvt, and nomad-redis only LibNetPvt. Tunnel through an app host that
+reaches both (bibdata-staging1 is on LibNetPvt), and give the real addresses for
+replication, because the servers replicate directly, not through the tunnel:
+
+```sh
+ssh -N -L 16379:lib-redis-staging1.princeton.edu:6379 \
+       -L 16380:nomad-redis-client-staging1.lib.princeton.edu:6379 \
+       pulsys@bibdata-staging1.lib.princeton.edu &
+mig() { devbox run -- ruby nomad/redis-standalone/scripts/migrate_redis_staging1_to_nomad.rb \
+  --log redis-migration.log \
+  --source 127.0.0.1:16379 --source-replica-addr lib-redis-staging1.princeton.edu:6379 \
+  --target 127.0.0.1:16380 --target-replica-addr nomad-redis-client-staging1.lib.princeton.edu:6379 "$@"; }
+```
+
+Keep the tunnel open from `sync` through `verify`. The `redis-cli -h ...`
+checks below have to run from an app host too, for example through
+`ansible bibdata_staging[0] -m ansible.builtin.command -a 'redis-cli ...'`.
+
 Neither server has a password today. If one gets one, export
 `SOURCE_REDIS_PASSWORD` / `TARGET_REDIS_PASSWORD` (for example from
 `ansible-vault view` or `lpass show`) and never pass it as a flag.
