@@ -68,17 +68,26 @@ Neither server has a password today. If one gets one, export
 
 ## T-1 day
 
-1. **Blocking: pulfalight can't reach nomad-redis yet.** The Nomad clients'
-   `DOCKER-USER` rules (`roles/pul_nomad/tasks/nomad/docker.yml`) only let
-   172.20.80.0/22 (LibNetPvt) and the load balancers reach container ports.
-   `pulfalight-staging1` (128.112.200.110) and `pulfalight-staging2`
-   (128.112.200.242) are on public Libnet, so their connections to 6379 get
-   dropped. All other app hosts and staging1 (172.20.80.187) are on
-   LibNetPvt. Fix that before cutover, for example with a rule like the
-   existing RabbitMQ one (`-p tcp -s 128.112.200.0/21 --dport 6379 -j RETURN`).
-   That is a change to a shared role, so get it reviewed. Another option is to
-   leave pulfalight on staging1 by overriding `central_redis_host` in
-   `group_vars/pulfalight/staging.yml`.
+1. **Open 6379 to pulfalight.** The Nomad clients' `DOCKER-USER` rules only
+   let 172.20.80.0/22 (LibNetPvt) and the load balancers reach container
+   ports. `pulfalight-staging1` (128.112.200.110) and `pulfalight-staging2`
+   (128.112.200.242) are on public Libnet; every other app host and staging1
+   (172.20.80.187) is on LibNetPvt.
+   `host_vars/nomad-redis-client-staging1.lib.princeton.edu.yml` sets
+   `nomad_docker_extra_allow` to allow 128.112.200.0/21 to port 6379 on that
+   one client only. Apply it to that host alone. It is a member of the
+   production Nomad cluster (staging pool), but `--limit` keeps the run on this
+   VM:
+
+   ```sh
+   ansible-playbook playbooks/nomad.yml -e runtime_env=production \
+     --limit nomad-redis-client-staging1.lib.princeton.edu --check --diff
+   ```
+
+   This runs the whole `firewall`, `bind9` and `pul_nomad` play, but only on
+   that VM (no task is tagged for just the Docker rules). The `after.rules`
+   change should be the two added lines; read anything else in the diff before
+   you go on. Then run it again without `--check`.
 2. Deploy the job with `nopass` and `maxmemory`:
    `ansible-playbook playbooks/nomad_redis_standalone.yml`. Check it:
 
