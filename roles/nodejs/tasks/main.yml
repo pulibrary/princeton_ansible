@@ -1,4 +1,14 @@
 ---
+- name: Nodejs | set file name for node to install on x64
+  ansible.builtin.set_fact:
+    node_installed_filename: 'linux-x64'
+  when: ansible_facts['architecture'] == 'x86_64'
+
+- name: Nodejs | set file name for node to install on arm
+  ansible.builtin.set_fact:
+    node_installed_filename: 'linux-arm64'
+  when: ansible_facts['architecture'] in ['aarch64', 'arm64']
+
 - name: Nodejs | Remove legacy Yarn repository files
   ansible.builtin.file:
     path: "{{ item }}"
@@ -88,17 +98,17 @@
 
 - name: Nodejs | download nodejs version
   ansible.builtin.unarchive:
-    src: "{{ nodejs_release_url }}/{{ desired_nodejs_version }}/node-{{ desired_nodejs_version }}-linux-x64.tar.gz"
+    src: "{{ nodejs_release_url }}/{{ desired_nodejs_version }}/node-{{ desired_nodejs_version }}-{{ node_installed_filename }}.tar.gz"
     dest: /usr/local
-    creates: /usr/local/node-{{ desired_nodejs_version }}-linux-x64
+    creates: /usr/local/node-{{ desired_nodejs_version }}-{{ node_installed_filename }}
     remote_src: true
 
 - name: Nodejs | Install corepack
   ansible.builtin.command:
-    cmd: "/usr/local/node-{{ desired_nodejs_version }}-linux-x64/bin/npm install -g corepack"
-    creates: "/usr/local/node-{{ desired_nodejs_version }}-linux-x64/lib/node_modules/corepack"
+    cmd: "/usr/local/node-{{ desired_nodejs_version }}-{{ node_installed_filename }}/bin/npm install -g corepack"
+    creates: "/usr/local/node-{{ desired_nodejs_version }}-{{ node_installed_filename }}/lib/node_modules/corepack"
   environment:
-    PATH: "/usr/local/node-{{ desired_nodejs_version }}-linux-x64/bin:/usr/bin:/bin"
+    PATH: "/usr/local/node-{{ desired_nodejs_version }}-{{ node_installed_filename }}/bin:/usr/bin:/bin"
   when:
     - use_yarn
     - nodejs_yarn_berry_enabled | bool
@@ -112,13 +122,13 @@
     state: link
     force: true
   loop:
-    - src: "/usr/local/node-{{ desired_nodejs_version }}-linux-x64/bin/node"
+    - src: "/usr/local/node-{{ desired_nodejs_version }}-{{ node_installed_filename }}/bin/node"
       dest: "/usr/local/bin/node"
-    - src: "/usr/local/node-{{ desired_nodejs_version }}-linux-x64/lib/node_modules/npm/bin/npm-cli.js"
+    - src: "/usr/local/node-{{ desired_nodejs_version }}-{{ node_installed_filename }}/lib/node_modules/npm/bin/npm-cli.js"
       dest: "/usr/local/bin/npm"
-    - src: "/usr/local/node-{{ desired_nodejs_version }}-linux-x64/lib/node_modules/npm/bin/npx-cli.js"
+    - src: "/usr/local/node-{{ desired_nodejs_version }}-{{ node_installed_filename }}/lib/node_modules/npm/bin/npx-cli.js"
       dest: "/usr/local/bin/npx"
-    - src: "/usr/local/node-{{ desired_nodejs_version }}-linux-x64/bin/corepack"
+    - src: "/usr/local/node-{{ desired_nodejs_version }}-{{ node_installed_filename }}/bin/corepack"
       dest: "/usr/local/bin/corepack"
 
 - name: Nodejs | Install Yarn Classic package
