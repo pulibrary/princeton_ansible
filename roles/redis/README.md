@@ -69,7 +69,7 @@ with, e.g., `ag central_redis.*: group_vars`
 -------------------|--|
 | bibdata | 6 |
 
-| lib-redis-staging1 | db number |
+| nomad-redis-client-staging1 (was lib-redis-staging1; set by `staging_central_redis_host`) | db number |
 -------------------|--|
 | pulfalight | 4 |
 | dpul | 5 |
