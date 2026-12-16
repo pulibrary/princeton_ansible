@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-"""Enroll cluster VMs in HA and maintain one strict negative affinity rule."""
+"""Enroll cluster VMs in HA and, optionally, maintain one strict negative
+affinity rule that keeps them off a single node."""
 
 import argparse
 import json
@@ -16,12 +17,16 @@ def api(method, path, **params):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
-def synchronize(rule_id, excluded_node, excluded_vmids=()):
+def synchronize(rule_id=None, excluded_node=None, excluded_vmids=()):
     excluded_vmids = {int(vmid) for vmid in excluded_vmids}
     status = api('get', '/cluster/status')
     if not any(row.get('type') == 'cluster' and row.get('quorate') == 1 for row in status):
         raise RuntimeError('Cluster is not quorate; leaving HA configuration unchanged')
-    if not any(row.get('type') == 'node' and row.get('name') == excluded_node for row in status):
+    manage_rule = bool(excluded_node)
+    if manage_rule and not rule_id:
+        raise ValueError('An excluded node needs a rule id')
+    if manage_rule and not any(row.get('type') == 'node' and row.get('name') == excluded_node
+                               for row in status):
         raise RuntimeError('Excluded node is not in this cluster')
 
     vms = [row for row in api('get', '/cluster/resources', type='vm')
@@ -32,10 +37,12 @@ def synchronize(rule_id, excluded_node, excluded_vmids=()):
         syslog.syslog(syslog.LOG_WARNING, 'No VMs found; retaining existing HA rule')
         return
     managed = {row['sid'] for row in api('get', '/cluster/ha/resources')}
-    rules = api('get', '/cluster/ha/rules')
-    current = next((row for row in rules if row['rule'] == rule_id), None)
-    if current and current['type'] != 'node-affinity':
-        raise RuntimeError('Target rule is not a node-affinity rule')
+    current = None
+    if manage_rule:
+        rules = api('get', '/cluster/ha/rules')
+        current = next((row for row in rules if row['rule'] == rule_id), None)
+        if current and current['type'] != 'node-affinity':
+            raise RuntimeError('Target rule is not a node-affinity rule')
     # Validate every new VM before enrolling any; unknown/offline status must
     # never be interpreted as a request to stop a guest.
     for vm in vms:
@@ -47,6 +54,10 @@ def synchronize(rule_id, excluded_node, excluded_vmids=()):
             api('create', '/cluster/ha/resources', sid=sid,
                 state='started' if vm['status'] == 'running' else 'stopped')
             syslog.syslog(syslog.LOG_INFO, f'Enrolled {sid} in HA')
+
+    if not manage_rule:
+        # Enrollment only; existing HA rules are left as they are.
+        return
 
     resources = ','.join(f"vm:{vmid}" for vmid in sorted({int(vm['vmid']) for vm in vms}))
     desired = dict(resources=resources, nodes=excluded_node, affinity='negative', strict=1)
@@ -67,10 +78,13 @@ def synchronize(rule_id, excluded_node, excluded_vmids=()):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--rule', required=True)
-    parser.add_argument('--excluded-node', required=True)
+    parser.add_argument('--rule', help='node-affinity rule id; needed with --excluded-node')
+    parser.add_argument('--excluded-node',
+                        help='keep VMs off this node; omit to only enroll VMs in HA')
     parser.add_argument('--exclude-vmids', nargs='*', type=int, default=[])
     args = parser.parse_args()
+    if args.excluded_node and not args.rule:
+        parser.error('--excluded-node requires --rule')
     syslog.openlog('proxmox-ha-affinity')
     try:
         synchronize(args.rule, args.excluded_node, args.exclude_vmids)
