@@ -15,6 +15,16 @@ The admin interfaces are available here:
 **Staging**: https://figgy-rabbitmq-staging.lib.princeton.edu
 **Production**: https://figgy-rabbitmq-production.lib.princeton.edu
 
+#### Wiping the Cluster
+
+If you need to fully reset the cluster do the following:
+
+1. Stop the job
+1. `ssh deploy@nomad-host-prod1.lib.princeton.edu`
+1. `nomad volume status -type host | grep rabbitmq-staging-cluster`
+1. For each volume: `nomad volume delete -type host <volume-id>`
+1. Run the playbook (to recreate volumes and deploy / start jobs)
+
 ### Memcached
 
 This deploys a single memcached instance

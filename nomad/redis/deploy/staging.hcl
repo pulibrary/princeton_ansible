@@ -9,6 +9,12 @@ job "redis-staging" {
   # Set a higher priority because this job only works on boxes with storage provisioned, so it needs to push other jobs off them.
   priority = 60
 
+  # Force Nomad to deploy this to pull a new nginx version every time.
+  # See https://danielabaron.me/blog/nomad-tips-and-tricks/#always-deploy-a-new-job-version for this tip.
+  meta {
+    run_uuid = "${uuidv4()}"
+  }
+
   # Three redises, watched by three sentinels.
   # Helpful docs: https://oneuptime.com/blog/post/2026-03-31-redis-sentinel-docker-compose/view, 
   # https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/
@@ -18,7 +24,7 @@ job "redis-staging" {
     constraint {
       attribute = "${node.unique.name}"
       operator = "set_contains_any"
-      value = "nomad-client-staging1,nomad-client-staging3,nomad-client-staging4"
+      value = "nomad-client-staging1,nomad-client-staging2,nomad-client-staging4"
     }
 
     shutdown_delay = "10s"
