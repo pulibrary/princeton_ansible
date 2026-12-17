@@ -4,9 +4,11 @@
 pdc_describe_nomad_redis_version: '8.10.4-alpine'
 nomad_job_vars:
   redis_version: '{{ pdc_describe_nomad_redis_version }}'
-# Holds the Redis data. Nomad places it on any staging-pool client except
-# nomad-redis-client-staging1 (the shared Redis uses 6379 there); the job then
-# always runs on whichever node holds this volume.
+# Holds the Redis data. Nomad places it on a staging-pool client where 6379 is
+# free; the job then always runs on whichever node holds this volume. Excluded
+# because they already publish 6379 (keep in sync with the job file):
+#   nomad-redis-client-staging1: redis-standalone-staging (shared Redis)
+#   nomad-client-staging1/3/4:   redis-staging (Sentinel, figgy-infrastructure)
 nomad_volumes:
   - name: 'pdc-describe-nomad-redis-staging'
     count: 1
@@ -15,6 +17,15 @@ nomad_volumes:
       - attribute: '${node.unique.name}'
         operator: '!='
         value: 'nomad-redis-client-staging1'
+      - attribute: '${node.unique.name}'
+        operator: '!='
+        value: 'nomad-client-staging1'
+      - attribute: '${node.unique.name}'
+        operator: '!='
+        value: 'nomad-client-staging3'
+      - attribute: '${node.unique.name}'
+        operator: '!='
+        value: 'nomad-client-staging4'
     # Container user 999 is remapped to 1000999 on the host.
     uid: 1000999
     gid: 1000999

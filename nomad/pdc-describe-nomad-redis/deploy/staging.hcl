@@ -18,8 +18,10 @@ job "pdc-describe-nomad-redis-staging" {
 
   # pdc-describe's own Redis, separate from the shared redis-standalone-staging.
   # Not pinned to a named node: it runs wherever its host volume was created,
-  # on any staging-pool client except nomad-redis-client-staging1 (the shared
-  # Redis already holds 6379 there).
+  # on a staging-pool client where 6379 is free. These already publish 6379:
+  #   nomad-redis-client-staging1: redis-standalone-staging (shared Redis)
+  #   nomad-client-staging1/3/4:   redis-staging (Sentinel, figgy-infrastructure)
+  # Keep this list in sync with group_vars/pdc_describe_nomad_redis/staging.yml.
   group "redis" {
     count = 1
 
@@ -27,6 +29,24 @@ job "pdc-describe-nomad-redis-staging" {
       attribute = "${node.unique.name}"
       operator = "!="
       value = "nomad-redis-client-staging1"
+    }
+
+    constraint {
+      attribute = "${node.unique.name}"
+      operator = "!="
+      value = "nomad-client-staging1"
+    }
+
+    constraint {
+      attribute = "${node.unique.name}"
+      operator = "!="
+      value = "nomad-client-staging3"
+    }
+
+    constraint {
+      attribute = "${node.unique.name}"
+      operator = "!="
+      value = "nomad-client-staging4"
     }
 
     # Remove from consul, wait 10s, then shut down.

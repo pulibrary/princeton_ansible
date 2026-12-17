@@ -8,7 +8,7 @@ and pulfalight use, and it doesn't run on that Redis's VM.
 | | pdc-describe-nomad-redis | redis-standalone (shared) |
 |---|---|---|
 | Nomad job / Consul service | `pdc-describe-nomad-redis-staging` | `redis-standalone-staging` |
-| Node | any staging-pool client except nomad-redis-client-staging1 | nomad-redis-client-staging1 |
+| Node | a staging-pool client with 6379 free (not nomad-redis-client-staging1 or nomad-client-staging1/3/4) | nomad-redis-client-staging1 |
 | Port | 6379 | 6379 |
 | Host volume | `pdc-describe-nomad-redis-staging` | `redis-standalone-staging` |
 | Memory (task / `maxmemory`) | 1024 MB / 768 MB | 2048 MB / 1536 MB |
@@ -19,7 +19,12 @@ and persist with AOF plus RDB under `/data`.
 ## Where it runs
 
 It isn't pinned to a named node. On the first deploy Nomad creates the host
-volume on a staging-pool client other than `nomad-redis-client-staging1`. The
+volume on a staging-pool client where 6379 is free. Excluded because they
+already publish 6379: `nomad-redis-client-staging1` (shared Redis) and
+`nomad-client-staging1`/`3`/`4` (`redis-staging`, the Sentinel Redis used by
+figgy-infrastructure). That leaves `nomad-client-staging2` and
+`dpul-collections-staging1`/`2` today. If another job claims 6379 on one of
+those, add it to the exclusions in both the job file and the group_vars. The
 job then always runs on the node that holds the volume, because its data lives
 there. To see which node that is:
 
