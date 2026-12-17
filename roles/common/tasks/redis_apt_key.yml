@@ -1,0 +1,99 @@
+---
+# Install the current Redis APT signing key and remove revoked ones. Run from
+# mirrors.yml before common's first apt update (a host holding a revoked key
+# fails every apt update until this has run), and from the redis role, which
+# passes its redis_apt_* settings in. It lives in common because redis depends
+# on common, so common can't include redis.
+
+# Fetch the signing key on every run (not just when the keyring is missing),
+# so a key rotation reaches hosts that already have a keyring.
+- name: Common | Redis key | Download Redis APT signing key (ASCII)
+  ansible.builtin.get_url:
+    url: "{{ common_redis_apt_key_url }}"
+    dest: /tmp/redis.gpg.key
+    mode: "0644"
+    force: true
+  changed_when: false
+
+- name: Common | Redis key | Read the downloaded key's fingerprint
+  ansible.builtin.shell: >-
+    set -o pipefail &&
+    gpg --show-keys --with-colons /tmp/redis.gpg.key
+    | awk -F: '$1 == "fpr" { print $10; exit }'
+  args:
+    executable: /bin/bash
+  register: common_redis_apt_key_downloaded
+  changed_when: false
+
+- name: Common | Redis key | Refuse any key that isn't Redis's current signing key
+  ansible.builtin.assert:
+    that:
+      - common_redis_apt_key_downloaded.stdout == common_redis_apt_key_fingerprint
+    fail_msg: >-
+      {{ common_redis_apt_key_url }} served a key with fingerprint
+      '{{ common_redis_apt_key_downloaded.stdout }}', expected
+      {{ common_redis_apt_key_fingerprint }}. Not installing it.
+    quiet: true
+
+- name: Common | Redis key | De-armor the signing key
+  ansible.builtin.command: gpg --batch --yes --dearmor -o /tmp/redis-archive-keyring.gpg /tmp/redis.gpg.key
+  changed_when: false
+
+- name: Common | Redis key | Install the Redis APT keyring
+  ansible.builtin.copy:
+    src: /tmp/redis-archive-keyring.gpg
+    dest: "{{ common_redis_keyring_path }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  register: common_redis_apt_keyring
+  become: true
+
+# Mirrors the check in Redis's APT instructions: any apt keyring that still
+# holds a revoked Redis key gets removed. Runs after the install above, so the
+# current keyring no longer matches.
+- name: Common | Redis key | Find apt keyrings that still hold a revoked Redis key
+  ansible.builtin.shell: |
+    set -o pipefail
+    for f in /usr/share/keyrings/* /etc/apt/keyrings/* /etc/apt/trusted.gpg.d/* /etc/apt/trusted.gpg; do
+      [ -f "$f" ] || continue
+      if gpg --show-keys --with-colons "$f" 2>/dev/null \
+        | awk -F: -v ids="{{ common_redis_apt_revoked_key_ids | join(' ') }}" \
+          'BEGIN { split(ids, a, " "); for (i in a) r[a[i]] = 1 } $1 == "pub" && ($5 in r) { found = 1 } END { exit !found }'; then
+        echo "$f"
+      fi
+    done
+    true
+  args:
+    executable: /bin/bash
+  register: common_redis_revoked_keyrings
+  changed_when: false
+  become: true
+
+- name: Common | Redis key | Remove keyring files that hold a revoked Redis key
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ common_redis_revoked_keyrings.stdout_lines | reject('equalto', '/etc/apt/trusted.gpg') | list }}"
+  register: common_redis_revoked_files
+  become: true
+
+# /etc/apt/trusted.gpg can hold other vendors' keys, so delete only the revoked
+# keys from it rather than the file. gpg needs full fingerprints to delete in
+# batch mode, so look them up from the key IDs first.
+- name: Common | Redis key | Remove revoked Redis keys from the legacy apt keyring
+  ansible.builtin.shell: |
+    set -o pipefail
+    for fpr in $(gpg --show-keys --with-colons /etc/apt/trusted.gpg \
+      | awk -F: -v ids="{{ common_redis_apt_revoked_key_ids | join(' ') }}" \
+        'BEGIN { split(ids, a, " "); for (i in a) r[a[i]] = 1 } $1 == "pub" { keep = ($5 in r) } $1 == "fpr" && keep { print $10; keep = 0 }'); do
+      gpg --batch --yes --no-default-keyring --keyring /etc/apt/trusted.gpg --delete-keys "$fpr"
+      echo "deleted $fpr"
+    done
+  args:
+    executable: /bin/bash
+  register: common_redis_revoked_legacy
+  changed_when: "'deleted' in common_redis_revoked_legacy.stdout"
+  when: "'/etc/apt/trusted.gpg' in common_redis_revoked_keyrings.stdout_lines"
+  become: true
