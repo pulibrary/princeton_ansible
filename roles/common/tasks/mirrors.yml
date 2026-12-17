@@ -167,6 +167,25 @@
     - ansible_facts['os_family'] == "Debian"
   ignore_errors: true
 
+# Redis revoked its APT signing key on 2026-12-16. A host whose Redis APT source
+# is still on the old key fails every apt update below, and so never reaches the
+# redis role that would fix it. Refresh the key here first, on hosts that have
+# a packages.redis.io source.
+- name: Common | Look for a Redis APT source
+  ansible.builtin.find:
+    paths: /etc/apt/sources.list.d
+    patterns: '*.list,*.sources'
+    contains: '.*packages\.redis\.io'
+  register: common_redis_apt_sources
+  when:
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Common | Refresh the Redis APT signing key before apt updates
+  ansible.builtin.include_tasks: redis_apt_key.yml
+  when:
+    - ansible_facts['os_family'] == "Debian"
+    - (common_redis_apt_sources.matched | default(0)) > 0
+
 # fix postgresql
 - name: Common | Fix PostgreSQL GPG key (migrate from legacy trusted.gpg)
   block:

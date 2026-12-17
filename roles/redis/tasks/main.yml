@@ -1,24 +1,14 @@
 ---
-- name: Redis | Download Redis GPG key (ASCII)
-  ansible.builtin.get_url:
-    url: "{{ redis_apt_key_url }}"
-    dest: /tmp/redis.gpg.key
-    mode: "0644"
-
-- name: Redis | De-armor Redis GPG key to binary keyring
-  ansible.builtin.shell: "gpg --dearmor < /tmp/redis.gpg.key > {{ redis_keyring_path }}"
-  args:
-    creates: "{{ redis_keyring_path }}"
-  become: true
-
-- name: Redis | Ensure keyring permissions
-  ansible.builtin.file:
-    path: "{{ redis_keyring_path }}"
-    mode: "0644"
-    owner: root
-    group: root
-    state: file
-  become: true
+# The key tasks live in common (redis depends on common, not the reverse).
+- name: Redis | Install the APT signing key and remove revoked keys
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: redis_apt_key.yml
+  vars:
+    common_redis_apt_key_url: "{{ redis_apt_key_url }}"
+    common_redis_apt_key_fingerprint: "{{ redis_apt_key_fingerprint }}"
+    common_redis_apt_revoked_key_ids: "{{ redis_apt_revoked_key_ids }}"
+    common_redis_keyring_path: "{{ redis_keyring_path }}"
 
 - name: Redis | Remove legacy repository files
   ansible.builtin.file:
@@ -47,10 +37,14 @@
     state: present
   register: redis_apt_repo
 
-- name: Redis | Update apt cache after adding Redis repository
+- name: Redis | Update apt cache after the Redis repository or its key changes
   ansible.builtin.apt:
     update_cache: true
-  when: redis_apt_repo is changed
+  when: >-
+    redis_apt_repo is changed
+    or common_redis_apt_keyring is changed
+    or common_redis_revoked_files is changed
+    or common_redis_revoked_legacy is changed
 
 - name: Redis | install redis packages
   ansible.builtin.apt:

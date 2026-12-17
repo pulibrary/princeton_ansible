@@ -33,3 +33,14 @@
   - name: redis-server systemd drop-in sets LimitNOFILE
     ansible.builtin.command: grep -E '^LimitNOFILE={{ redis_limit_nofile | default(65536) }}$' /etc/systemd/system/redis-server.service.d/limits.conf
     changed_when: false
+
+  - name: Redis APT keyring holds the current signing key
+    ansible.builtin.shell: >-
+      set -o pipefail &&
+      gpg --show-keys --with-colons /usr/share/keyrings/redis-archive-keyring.gpg
+      | awk -F: '$1 == "fpr" { print $10; exit }'
+    args:
+      executable: /bin/bash
+    register: redis_keyring_fpr
+    changed_when: false
+    failed_when: redis_keyring_fpr.stdout != '7D18B3118601AE8E7164060C1DAFBC586C45B649'
