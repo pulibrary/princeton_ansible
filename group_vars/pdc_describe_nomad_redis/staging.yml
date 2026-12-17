@@ -4,14 +4,16 @@
 pdc_describe_nomad_redis_version: '8.10.4-alpine'
 nomad_job_vars:
   redis_version: '{{ pdc_describe_nomad_redis_version }}'
-# Holds the Redis data. Pinned to the same VM as the job, and separate from
-# the redis-standalone-staging volume on that VM.
+# Holds the Redis data. Nomad places it on any staging-pool client except
+# nomad-redis-client-staging1 (the shared Redis uses 6379 there); the job then
+# always runs on whichever node holds this volume.
 nomad_volumes:
   - name: 'pdc-describe-nomad-redis-staging'
     count: 1
     node_pool: 'staging'
     constraints:
       - attribute: '${node.unique.name}'
+        operator: '!='
         value: 'nomad-redis-client-staging1'
     # Container user 999 is remapped to 1000999 on the host.
     uid: 1000999

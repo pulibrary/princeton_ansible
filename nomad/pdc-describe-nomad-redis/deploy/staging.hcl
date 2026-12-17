@@ -17,13 +17,15 @@ job "pdc-describe-nomad-redis-staging" {
   priority = 60
 
   # pdc-describe's own Redis, separate from the shared redis-standalone-staging.
-  # It runs on the same VM, nomad-redis-client-staging1, with its own host
-  # volume, port (6380) and memory limit, so neither can fill or restart the other.
+  # Not pinned to a named node: it runs wherever its host volume was created,
+  # on any staging-pool client except nomad-redis-client-staging1 (the shared
+  # Redis already holds 6379 there).
   group "redis" {
     count = 1
 
     constraint {
       attribute = "${node.unique.name}"
+      operator = "!="
       value = "nomad-redis-client-staging1"
     }
 
@@ -46,11 +48,8 @@ job "pdc-describe-nomad-redis-staging" {
     }
 
     network {
-      # 6379 on this VM belongs to redis-standalone-staging. Inside the
-      # container Redis still listens on 6379.
       port "redis" {
-        static = 6380
-        to = 6379
+        static = 6379
       }
 
       dns {
