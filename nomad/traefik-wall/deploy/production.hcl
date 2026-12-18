@@ -112,7 +112,7 @@ job "traefik-wall-production" {
 
       resources {
         cpu    = 4000
-        memory = 4096
+        memory = 8192
       }
     }
   }
