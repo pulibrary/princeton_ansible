@@ -106,3 +106,26 @@ redis__server_static_options:
   - "tcp-backlog"
   - "unixsocket"
   - "unixsocketperm"
+
+# Nightly backups (tasks/backup.yml). A systemd timer takes a fresh RDB
+# snapshot with `redis-cli --rdb` (over the replication protocol, so the
+# server's own dump.rdb isn't touched), gzips it and copies it over SSH to the
+# backup server, which keeps the files and copies them to Google Cloud
+# Storage (playbooks/lib_backup.yml).
+redis_backup_enabled: false
+redis_backup_host: "lib-bkpsvr.princeton.edu"
+redis_backup_user: "bkpredis"
+redis_backup_remote_dir: "/backup/redis/{{ inventory_hostname }}"
+# The private half of the key in the bkpredis user's authorized_keys on the
+# backup server. Set it from vault (vault_redis_backup_ssh_private_key).
+redis_backup_ssh_private_key: ""
+redis_backup_ssh_key_path: "/root/.ssh/redis_backup_ed25519"
+redis_backup_known_hosts_path: "/root/.ssh/redis_backup_known_hosts"
+redis_backup_script_path: "/usr/local/bin/redis_backup.sh"
+redis_backup_work_dir: "/var/tmp/redis-backup"
+redis_backup_service_name: "redis-backup.service"
+redis_backup_timer_name: "redis-backup.timer"
+redis_backup_on_calendar: "*-*-* 02:15:00"
+redis_backup_randomized_delay: "600"
+redis_backup_timeout: "1h"
+redis_backup_compression_level: 6

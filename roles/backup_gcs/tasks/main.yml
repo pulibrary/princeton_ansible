@@ -1,0 +1,36 @@
+---
+- name: Backup GCS | Require a bucket and a service account key
+  ansible.builtin.assert:
+    that:
+      - backup_gcs_bucket_name | length > 0
+      - backup_gcs_key_src | length > 0
+      - backup_gcs_sync_source | length > 0
+    fail_msg: >-
+      Set backup_gcs_bucket_name, backup_gcs_key_src (a vault-encrypted key in
+      roles/backup_gcs/files/) and backup_gcs_sync_source.
+    quiet: true
+
+- name: Backup GCS | Mount the bucket
+  ansible.builtin.include_tasks: mount.yml
+
+- name: Backup GCS | Copy the backups into the bucket on a timer
+  ansible.builtin.include_tasks: sync.yml
+
+- name: Backup GCS | Rotate the gcsfuse log
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/backup-gcsfuse
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible
+      {{ backup_gcs_fuse_log_dir }}/*.log {
+          weekly
+          rotate 8
+          compress
+          delaycompress
+          missingok
+          notifempty
+          copytruncate
+      }
+  when: running_on_server

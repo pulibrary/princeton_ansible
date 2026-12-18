@@ -1,0 +1,66 @@
+---
+# Nightly Redis snapshot, copied over SSH to the backup server
+# (playbooks/lib_backup.yml), which keeps it and copies it to Google Cloud
+# Storage. Enabled with redis_backup_enabled.
+
+- name: Redis | Backup | Require the backup SSH key
+  ansible.builtin.assert:
+    that:
+      - redis_backup_ssh_private_key | length > 0
+    fail_msg: >-
+      redis_backup_enabled is true but redis_backup_ssh_private_key is empty.
+      Set vault_redis_backup_ssh_private_key in this group's vault.yml.
+    quiet: true
+
+- name: Redis | Backup | Ensure root's SSH directory exists
+  ansible.builtin.file:
+    path: "{{ redis_backup_ssh_key_path | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Redis | Backup | Install the backup SSH key
+  ansible.builtin.copy:
+    content: "{{ redis_backup_ssh_private_key | trim }}\n"
+    dest: "{{ redis_backup_ssh_key_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Redis | Backup | Ensure the working directory exists
+  ansible.builtin.file:
+    path: "{{ redis_backup_work_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Redis | Backup | Install the backup script
+  ansible.builtin.template:
+    src: redis_backup.sh.j2
+    dest: "{{ redis_backup_script_path }}"
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Redis | Backup | Install the backup service and timer
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: redis-backup.service.j2, dest: "{{ redis_backup_service_name }}" }
+    - { src: redis-backup.timer.j2, dest: "{{ redis_backup_timer_name }}" }
+  register: redis_backup_units
+
+- name: Redis | Backup | Enable and start the backup timer
+  ansible.builtin.systemd:
+    name: "{{ redis_backup_timer_name }}"
+    enabled: true
+    state: started
+    daemon_reload: "{{ redis_backup_units is changed }}"
+  when: running_on_server

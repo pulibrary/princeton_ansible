@@ -1,0 +1,34 @@
+---
+- name: Backup GCS | Install rsync
+  ansible.builtin.apt:
+    name: rsync
+    state: present
+  when: running_on_server
+
+- name: Backup GCS | Install the copy script
+  ansible.builtin.template:
+    src: backup_gcs_sync.sh.j2
+    dest: "{{ backup_gcs_sync_script_path }}"
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Backup GCS | Install the copy service and timer
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: backup-gcs-sync.service.j2, dest: "{{ backup_gcs_sync_service_name }}" }
+    - { src: backup-gcs-sync.timer.j2, dest: "{{ backup_gcs_sync_timer_name }}" }
+  register: backup_gcs_sync_units
+
+- name: Backup GCS | Enable and start the copy timer
+  ansible.builtin.systemd:
+    name: "{{ backup_gcs_sync_timer_name }}"
+    enabled: true
+    state: started
+    daemon_reload: "{{ backup_gcs_sync_units is changed }}"
+  when: running_on_server
