@@ -4,6 +4,15 @@ mysql_host: "mysql-db-prod1.princeton.edu"
 mysql_bind_address: "0.0.0.0"
 mysql_root_password: "{{ vault_mysql_root_password }}"
 
+# slavery-prod2 sits on the public PU network, not LibNetPvt, so the firewall
+# role's trusted CIDR rule doesn't cover it. Without this UFW silently drops its
+# MySQL traffic.
+firewall_additional_rules:
+  - port: 3306
+    protocol: tcp
+    source: 128.112.203.116/32
+    comment: slavery-prod2 - MySQL
+
 # gcsfuse cloud backup
 # Production is the only environment we back up.
 mysql_gcs_backup_enabled: true
