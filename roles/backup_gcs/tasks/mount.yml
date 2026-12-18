@@ -1,0 +1,337 @@
+---
+# Mount the backup bucket with gcsfuse. Adapted from roles/postgresql/tasks/backup_gcs_mount.yml
+
+- name: Backup GCS | Install gcsfuse dependencies
+  ansible.builtin.apt:
+    name:
+      - gnupg
+      - lsb-release
+      - curl
+      - acl
+    state: present
+    update_cache: true
+  when: running_on_server
+
+- name: Backup GCS | Add gcsfuse apt key
+  ansible.builtin.apt_key:
+    url: https://packages.cloud.google.com/apt/doc/apt-key.gpg
+    state: present
+  when: running_on_server
+
+- name: Backup GCS | Remove legacy gcsfuse apt source list
+  ansible.builtin.file:
+    path: /etc/apt/sources.list.d/gcsfuse.list
+    state: absent
+  when: running_on_server
+
+- name: Backup GCS | Ensure python3-debian is installed for deb822_repository
+  ansible.builtin.apt:
+    name: python3-debian
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when: running_on_server
+
+- name: Backup GCS | Add gcsfuse apt repository
+  ansible.builtin.deb822_repository:
+    name: gcsfuse
+    types: [deb]
+    uris: https://packages.cloud.google.com/apt
+    suites: ["gcsfuse-{{ ansible_facts['distribution_release'] }}"]
+    components: [main]
+    state: present
+  when: running_on_server
+
+- name: Backup GCS | Install gcsfuse
+  ansible.builtin.apt:
+    name: gcsfuse
+    state: present
+    update_cache: true
+  when: running_on_server
+
+- name: Backup GCS | Copy GCS service account key
+  ansible.builtin.copy:
+    src: "{{ backup_gcs_key_src }}"
+    dest: "{{ backup_gcs_key_path }}"
+    mode: "0600"
+    owner: root
+    group: root
+  register: backup_gcs_key
+  when: running_on_server
+
+- name: Backup GCS | Ensure FUSE allows allow_other
+  ansible.builtin.lineinfile:
+    path: /etc/fuse.conf
+    regexp: '^\s*#?\s*user_allow_other\s*$'
+    line: user_allow_other
+    state: present
+    create: true
+    mode: "0644"
+  register: backup_gcs_fuse_conf
+  when: running_on_server
+
+- name: Backup GCS | Ensure gcsfuse log directory exists
+  ansible.builtin.file:
+    path: "{{ backup_gcs_fuse_log_dir }}"
+    state: directory
+    owner: "{{ backup_gcs_user }}"
+    group: "{{ backup_gcs_group }}"
+    mode: "0755"
+  when: running_on_server
+
+# Before v3.0 gcsfuse stages a whole file on local disk and uploads it on
+# close, so publishing a large dump needs as much free space as the dump
+# itself. The default location is /tmp; pointing it somewhere deliberate keeps
+# that space usage predictable and visible next to the backups it belongs to.
+- name: Backup GCS | Ensure gcsfuse write staging directory exists
+  ansible.builtin.file:
+    path: "{{ backup_gcs_fuse_temp_dir }}"
+    state: directory
+    owner: "{{ backup_gcs_user }}"
+    group: "{{ backup_gcs_group }}"
+    mode: "0750"
+  when: running_on_server
+
+- name: Backup GCS | Resolve gcsfuse service user UID
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/id
+      - -u
+      - "{{ backup_gcs_user }}"
+  register: backup_gcs_uid
+  changed_when: false
+  when: running_on_server
+
+- name: Backup GCS | Resolve gcsfuse service user GID
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/id
+      - -g
+      - "{{ backup_gcs_user }}"
+  register: backup_gcs_gid
+  changed_when: false
+  when: running_on_server
+
+# findmnt checks the kernel mount table without accessing the mounted
+# filesystem. This still works when the FUSE endpoint is disconnected.
+- name: Backup GCS | Check GCS backup mount table
+  ansible.builtin.command:
+    argv:
+      - findmnt
+      - --noheadings
+      - --mountpoint
+      - "{{ backup_gcs_mountpoint }}"
+  register: backup_gcs_mount_table
+  changed_when: false
+  failed_when: false
+  when: running_on_server
+
+# A mount can exist in the kernel mount table while its FUSE process is dead.
+- name: Backup GCS | Check GCS backup mount accessibility
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/stat
+      - --dereference
+      - --format=%F
+      - "{{ backup_gcs_mountpoint }}"
+  register: backup_gcs_mount_stat
+  changed_when: false
+  failed_when: false
+  when:
+    - running_on_server
+    - backup_gcs_mount_table.rc == 0
+
+- name: Backup GCS | Determine whether GCS mount is stale
+  ansible.builtin.set_fact:
+    backup_gcs_mount_is_stale: >-
+      {{
+        backup_gcs_mount_table.rc == 0
+        and (backup_gcs_mount_stat.rc | default(1)) != 0
+      }}
+  when: running_on_server
+
+- name: Backup GCS | Recover disconnected GCS backup mount
+  when:
+    - running_on_server
+    - backup_gcs_mount_is_stale | bool
+  block:
+    - name: Backup GCS | Stop GCS backup mount service
+      ansible.builtin.systemd:
+        name: "{{ backup_gcs_service_name }}"
+        state: stopped
+      failed_when: false
+
+    - name: Backup GCS | Lazily detach disconnected FUSE mount
+      ansible.builtin.command:
+        argv:
+          - /bin/fusermount
+          - -uz
+          - "{{ backup_gcs_mountpoint }}"
+      register: backup_gcs_fusermount
+      changed_when: backup_gcs_fusermount.rc == 0
+      failed_when: false
+
+    - name: Backup GCS | Check mount table after FUSE detach
+      ansible.builtin.command:
+        argv:
+          - findmnt
+          - --noheadings
+          - --mountpoint
+          - "{{ backup_gcs_mountpoint }}"
+      register: backup_gcs_mount_after_fusermount
+      changed_when: false
+      failed_when: false
+
+    - name: Backup GCS | Lazily unmount remaining stale mount
+      ansible.builtin.command:
+        argv:
+          - /bin/umount
+          - --lazy
+          - "{{ backup_gcs_mountpoint }}"
+      register: backup_gcs_lazy_unmount
+      changed_when: backup_gcs_lazy_unmount.rc == 0
+      failed_when: false
+      when: backup_gcs_mount_after_fusermount.rc == 0
+
+    - name: Backup GCS | Verify stale mount was removed
+      ansible.builtin.command:
+        argv:
+          - findmnt
+          - --noheadings
+          - --mountpoint
+          - "{{ backup_gcs_mountpoint }}"
+      register: backup_gcs_mount_after_recovery
+      changed_when: false
+      failed_when: false
+      retries: 3
+      delay: 1
+      until: backup_gcs_mount_after_recovery.rc != 0
+
+    - name: Backup GCS | Fail if stale mount remains
+      ansible.builtin.assert:
+        that:
+          - backup_gcs_mount_after_recovery.rc != 0
+        fail_msg: >-
+          Unable to remove the disconnected GCS FUSE mount at
+          {{ backup_gcs_mountpoint }}.
+
+- name: Backup GCS | Ensure GCS backup mountpoint parent exists
+  ansible.builtin.file:
+    path: "{{ backup_gcs_mountpoint | dirname }}"
+    state: directory
+    owner: "{{ backup_gcs_user }}"
+    group: "{{ backup_gcs_group }}"
+    mode: "0755"
+  when: running_on_server
+
+- name: Backup GCS | Ensure GCS backup mountpoint exists
+  ansible.builtin.file:
+    path: "{{ backup_gcs_mountpoint }}"
+    state: directory
+    owner: "{{ backup_gcs_user }}"
+    group: "{{ backup_gcs_group }}"
+    mode: "0755"
+  when:
+    - running_on_server
+    - >-
+      backup_gcs_mount_table.rc != 0
+      or backup_gcs_mount_is_stale | bool
+
+- name: Backup GCS | Create the gcsfuse mount systemd service
+  ansible.builtin.copy:
+    content: |
+      [Unit]
+      Description=gcsfuse mount for {{ backup_gcs_bucket_name }}
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User={{ backup_gcs_user }}
+      Group={{ backup_gcs_group }}
+      Environment="GOOGLE_APPLICATION_CREDENTIALS={{ backup_gcs_key_path }}"
+      ExecStart=/usr/bin/gcsfuse \
+        --foreground \
+        --uid={{ backup_gcs_uid.stdout }} \
+        --gid={{ backup_gcs_gid.stdout }} \
+        --file-mode=0640 \
+        --dir-mode=0750 \
+        --implicit-dirs \
+        --metadata-cache-ttl-secs=60 \
+        --max-retry-sleep=30s \
+        --temp-dir={{ backup_gcs_fuse_temp_dir }} \
+        --log-file={{ backup_gcs_fuse_log_dir }}/gcsfuse.log \
+        --log-format=json \
+        --log-severity=info \
+        --key-file={{ backup_gcs_key_path }} \
+        -o allow_other \
+        {{ backup_gcs_bucket_name }} \
+        {{ backup_gcs_mountpoint }}
+      ExecStop=-/bin/fusermount -uz {{ backup_gcs_mountpoint }}
+      Restart=on-failure
+      RestartSec=10
+      TimeoutStopSec=30
+
+      [Install]
+      WantedBy=multi-user.target
+    dest: "/etc/systemd/system/{{ backup_gcs_service_name }}"
+    mode: "0644"
+    owner: root
+    group: root
+  register: backup_gcs_service_unit
+  when: running_on_server
+
+- name: Backup GCS | Enable and start GCS backup mount service
+  ansible.builtin.systemd:
+    name: "{{ backup_gcs_service_name }}"
+    enabled: true
+    masked: false
+    state: >-
+      {{
+        'restarted'
+        if (
+          backup_gcs_service_unit.changed
+          or backup_gcs_key.changed
+          or backup_gcs_fuse_conf.changed
+        )
+        else 'started'
+      }}
+    daemon_reload: true
+  when: running_on_server
+
+- name: Backup GCS | Wait for GCS mount table entry
+  ansible.builtin.command:
+    argv:
+      - findmnt
+      - --noheadings
+      - --output
+      - SOURCE,FSTYPE,TARGET
+      - --mountpoint
+      - "{{ backup_gcs_mountpoint }}"
+  register: backup_gcs_mount_check
+  changed_when: false
+  retries: 6
+  delay: 5
+  until: backup_gcs_mount_check.rc == 0
+  when: running_on_server
+
+- name: Backup GCS | Verify GCS mount is accessible
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/stat
+      - --dereference
+      - --format=%F
+      - "{{ backup_gcs_mountpoint }}"
+  register: backup_gcs_mount_access_check
+  changed_when: false
+  retries: 6
+  delay: 5
+  until: backup_gcs_mount_access_check.rc == 0
+  when: running_on_server
+
+- name: Backup GCS | Display GCS mount status
+  ansible.builtin.debug:
+    msg:
+      - "GCS mount is active and accessible"
+      - "{{ backup_gcs_mount_check.stdout }}"
+  when: running_on_server
