@@ -1,0 +1,36 @@
+---
+# Mount a Google Cloud Storage bucket with gcsfuse (the pattern from
+# roles/postgresql/tasks/backup_gcs_mount.yml) and copy a local directory into
+# it on a systemd timer.
+
+# Required: the bucket, and a vault-encrypted service account key that can
+# write to it (in this role's files/ directory, like
+# roles/postgresql/files/postgres-backup-production-account-key.json).
+backup_gcs_bucket_name: ""
+backup_gcs_key_src: ""
+
+backup_gcs_key_path: "/etc/backup-gcs-account-key.json"
+backup_gcs_mountpoint: "/mnt/gcs-backup"
+backup_gcs_service_name: "backup-gcs-mount.service"
+backup_gcs_user: "root"
+backup_gcs_group: "root"
+backup_gcs_fuse_log_dir: "/var/log/gcsfuse"
+# Where gcsfuse stages writes before uploading. Before v3.0 it stages an entire
+# file locally, so this needs as much free space as the largest file copied.
+backup_gcs_fuse_temp_dir: "/var/cache/gcsfuse-tmp"
+
+# What to copy, and where in the bucket: <source> lands in
+# gs://<bucket>/<prefix>/<basename of source>/. Files only ever get added or
+# updated in the bucket; deleting a file locally doesn't delete its copy.
+# Retention in the bucket comes from the bucket's lifecycle rules.
+backup_gcs_sync_source: "/backup"
+backup_gcs_sync_prefix: "{{ inventory_hostname }}"
+backup_gcs_sync_excludes:
+  - "*.part"
+  - ".*"
+backup_gcs_sync_script_path: "/usr/local/bin/backup_gcs_sync.sh"
+backup_gcs_sync_service_name: "backup-gcs-sync.service"
+backup_gcs_sync_timer_name: "backup-gcs-sync.timer"
+backup_gcs_sync_on_calendar: "*-*-* 04:00:00"
+backup_gcs_sync_randomized_delay: "600"
+backup_gcs_sync_timeout: "12h"

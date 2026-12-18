@@ -9,6 +9,10 @@
 
   roles:
     - role: common
+    # Mounts a Google Cloud Storage bucket and copies everything under /backup
+    # into it on a timer (backup_gcs_sync_source).
+    - role: backup_gcs
+      tags: backup_gcs
 
   vars:
     # You can add more always-allowed users here later if needed
@@ -39,6 +43,26 @@
         group: backup
         owner: "{{ item.name }}"
       loop: "{{ backup_users }}"
+
+    - name: Install SSH keys for users that push with a key
+      ansible.posix.authorized_key:
+        user: "{{ item.0.name }}"
+        key: "{{ item.1 }}"
+        state: present
+      loop: "{{ backup_users | subelements('authorized_keys', skip_missing=True) }}"
+      loop_control:
+        label: "{{ item.0.name }}"
+
+    - name: Prune old Redis snapshots
+      ansible.builtin.cron:
+        name: "prune Redis snapshots older than {{ redis_backup_days_to_keep }} days"
+        user: root
+        minute: "30"
+        hour: "5"
+        job: >-
+          find /backup/redis -type f
+          \( -name '*.rdb.gz' -mtime +{{ redis_backup_days_to_keep }}
+          -o -name '*.part' -mtime +1 \) -delete
 
     - name: Ensure password authentication is enabled in sshd_config
       ansible.builtin.lineinfile:

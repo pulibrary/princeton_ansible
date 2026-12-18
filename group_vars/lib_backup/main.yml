@@ -1,5 +1,7 @@
 ---
 # vault password entered using `python -c 'import crypt; print(crypt.crypt("PLAINTEXT_PASSWORD", crypt.mksalt(crypt.METHOD_SHA512)))'`
+# Each user gets /backup/<file_path_name>. authorized_keys is optional; hosts
+# that push with a script (rather than an appliance with a password) use a key.
 backup_users:
   - name: bkppalofw
     password: "{{ vault_bkppalofw_pass }}"
@@ -7,3 +9,23 @@ backup_users:
   - name: bkpvcenter
     password: "{{ vault_bkpvcenter_pass }}"
     file_path_name: vcenter
+  # Nightly Redis snapshots from lib-redis-staging1 and
+  # pdc-describe-redis-staging1 (roles/redis/tasks/backup.yml), one directory
+  # per host under /backup/redis/.
+  - name: bkpredis
+    password: "{{ vault_bkpredis_pass }}"
+    file_path_name: redis
+    authorized_keys:
+      - "{{ vault_bkpredis_authorized_key }}"
+
+# Redis snapshots older than this are deleted from /backup/redis on this
+# server. The copies in Google Cloud Storage are kept by the bucket's own
+# lifecycle rules.
+redis_backup_days_to_keep: 14
+
+# Copy everything under /backup to Google Cloud Storage (roles/backup_gcs),
+# following the PostgreSQL gcsfuse pattern. Lands in
+# gs://pul-lib-backup/<this host>/backup/.
+backup_gcs_bucket_name: "pul-lib-backup"
+backup_gcs_key_src: "files/lib-backup-account-key.json"
+backup_gcs_sync_source: "/backup"
