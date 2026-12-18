@@ -11,7 +11,7 @@ Used by `playbooks/lib_backup.yml` to copy everything under `/backup` on
 
 ## Before the first run
 
-1. Create the bucket (`backup_gcs_bucket_name`) and a service account that can
+1. Create the bucket (`backup_gcs_bucket_name`) in **us-east4**, and a service account that can
    create and overwrite objects in it.
 2. Put the service account's JSON key, vault-encrypted, at
    `roles/backup_gcs/files/<name>.json` and set `backup_gcs_key_src` to
