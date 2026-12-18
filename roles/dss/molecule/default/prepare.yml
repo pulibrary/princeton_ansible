@@ -112,6 +112,29 @@
   hosts: instance
   become: true
   tasks:
+    # The ubuntu-24.04 test image creates pulsys as 1001 (its stock ubuntu user
+    # holds 1000), which is the ID deploy_user gives deploy (deploy_user_uid),
+    # so groupmod fails with "GID 1001 already exists". Production noble hosts
+    # have pulsys at 1050; match them so 1001 is free for deploy.
+    - name: Look up pulsys
+      ansible.builtin.getent:
+        database: passwd
+        key: pulsys
+        fail_key: false
+
+    - name: Renumber the pulsys group to 1050, as on production noble hosts
+      ansible.builtin.group:
+        name: pulsys
+        gid: 1050
+      when: ansible_facts.getent_passwd.pulsys is not none
+
+    - name: Renumber the pulsys user to 1050, as on production noble hosts
+      ansible.builtin.user:
+        name: pulsys
+        uid: 1050
+        group: pulsys
+      when: ansible_facts.getent_passwd.pulsys is not none
+
     - name: Ensure deploy user exists
       ansible.builtin.user:
         name: deploy
