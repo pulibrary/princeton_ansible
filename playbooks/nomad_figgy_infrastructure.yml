@@ -8,7 +8,6 @@
   remote_user: pulsys
   become: true
   vars:
-    runtime_env_or_default: "{{ runtime_env | default('staging') }}"
     nomad_hcl: "{{ playbook_dir }}/../nomad/figgy-infrastructure/deploy/{{ runtime_env | default('staging') }}.hcl"
 
   # Vault files (env-agnostic secrets or per-env keys within)
@@ -20,40 +19,3 @@
     - "../group_vars/nomad_figgy_infrastructure/{{ runtime_env | default('staging') }}.yml"
   roles:
     - role: roles/nomad_app
-  tasks:
-    - name: Create consul policy for RabbitMQ peer discovery
-      community.general.consul_policy:
-        token: '{{ consul_acl_management_token }}'
-        name: 'rabbitmq-{{ runtime_env_or_default }}-peer-discovery'
-        description: 'Lets the {{ runtime_env_or_default }} brokers find each other via Consul'
-        rules: |
-          service_prefix "rabbitmq-{{ runtime_env_or_default }}-peers" {
-            policy = "write"
-          }
-          key_prefix "rabbitmq-{{ runtime_env_or_default }}" {
-            policy = "write"
-          }
-          session_prefix "" {
-            policy = "write"
-          }
-      run_once: true
-
-    - name: Create consul role for RabbitMQ peer discovery
-      community.general.consul_role:
-        token: '{{ consul_acl_management_token }}'
-        name: 'nomad-tasks-figgy-infrastructure-{{ runtime_env_or_default }}'
-        policies:
-          - name: 'rabbitmq-{{ runtime_env_or_default }}-peer-discovery'
-      run_once: true
-
-    - name: Bind figgy-infrastructure-{{ runtime_env_or_default }} task identities to that role
-      community.general.consul_binding_rule:
-        token: '{{ consul_acl_management_token }}'
-        name: 'nomad-tasks-figgy-infrastructure-{{ runtime_env_or_default }}'
-        auth_method: 'nomad-workloads'
-        bind_type: 'role'
-        bind_name: 'nomad-tasks-figgy-infrastructure-{{ runtime_env_or_default }}'
-        selector: >-
-          "nomad_service" not in value and
-          value.nomad_job_id == "figgy-infrastructure-{{ runtime_env_or_default }}"
-      run_once: true
