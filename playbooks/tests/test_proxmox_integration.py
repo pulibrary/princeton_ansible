@@ -98,7 +98,11 @@ class ProxmoxIntegrationTests(unittest.TestCase):
                 self.assertEqual(render('{{ ' + cleanup['when'] + ' }}'), not expected)
                 command = shlex.split(render(schedule['ansible.builtin.cron']['job']))
                 self.assertEqual(command[command.index('--exclude-vmids') + 1:], ['1000'])
-                script_args = command[command.index('--rule'):]
+                script = '/usr/local/sbin/sync-proxmox-ha-affinity'
+                script_args = command[command.index(script) + 1:]
+                # Staging is enrollment only: no rule or excluded node.
+                self.assertNotIn('--rule', script_args)
+                self.assertNotIn('--excluded-node', script_args)
                 # Exercise the installed script's argparse without any API calls.
                 result = subprocess.run([sys.executable,
                     str(ROOT / 'roles/proxmox_ha_affinity/files/sync-proxmox-ha-affinity.py'),

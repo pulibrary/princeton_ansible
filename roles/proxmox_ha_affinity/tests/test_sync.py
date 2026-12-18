@@ -113,6 +113,23 @@ class SyncTests(unittest.TestCase):
             self.run_sync()
         self.assertEqual(self.writes, [])
 
+    def test_without_excluded_node_only_enrolls_and_leaves_rules_alone(self):
+        self.status = [{'type': 'cluster', 'quorate': 1}]
+        self.existing_rule(resources='vm:100')
+        self.managed = []
+        with patch.object(sync, 'api', side_effect=self.api) as api:
+            sync.synchronize(excluded_vmids=[])
+        self.assertEqual(self.writes, [
+            ('create', '/cluster/ha/resources', dict(sid='vm:100', state='started')),
+            ('create', '/cluster/ha/resources', dict(sid='vm:200', state='stopped'))])
+        self.assertNotIn('/cluster/ha/rules', [call.args[1] for call in api.call_args_list])
+
+    def test_excluded_node_needs_a_rule_id(self):
+        with patch.object(sync, 'api', side_effect=self.api):
+            with self.assertRaisesRegex(ValueError, 'rule id'):
+                sync.synchronize(None, 'witness')
+        self.assertEqual(self.writes, [])
+
     def test_api_failure_does_not_write_a_partial_list(self):
         with patch.object(sync, 'api', side_effect=subprocess.CalledProcessError(1, 'pvesh')):
             with self.assertRaises(subprocess.CalledProcessError):

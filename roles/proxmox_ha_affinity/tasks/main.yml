@@ -3,8 +3,7 @@
   ansible.builtin.assert:
     that:
       - proxmox_ha_affinity_runner in groups['proxmox_servers']
-      - proxmox_ha_affinity_rule | length > 0
-      - proxmox_ha_affinity_excluded_node | length > 0
+      - proxmox_ha_affinity_excluded_node | length == 0 or proxmox_ha_affinity_rule | length > 0
   when: proxmox_ha_affinity_enabled | bool
 
 - name: Install HA affinity scheduler dependencies
@@ -35,8 +34,10 @@
     job: >-
       /usr/bin/flock -n /run/lock/proxmox-ha-affinity.lock
       /usr/local/sbin/sync-proxmox-ha-affinity
+      {% if proxmox_ha_affinity_excluded_node | length > 0 %}
       --rule {{ proxmox_ha_affinity_rule | quote }}
       --excluded-node {{ proxmox_ha_affinity_excluded_node | quote }}
+      {% endif %}
       --exclude-vmids {{ proxmox_ha_affinity_excluded_vmids | map('string') | map('quote') | join(' ') }}
     state: present
   when:
