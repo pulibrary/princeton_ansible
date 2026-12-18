@@ -3,8 +3,8 @@
 # ansible-galaxy collection install prometheus.prometheus
 # To update just ruby: ansible-playbook playbooks/figgy_staging.yml -e rolling 1 --tags ruby
 # **NOTE**: Figgy configures its bind9 to query `nomad-host-prod1/2/3` for *.consul addresses. If you suddenly get failed connections to those addresses, look there!
-- name: build or update figgy staging system
-  hosts: figgy_staging
+- name: build or update figgy staging webservers
+  hosts: figgy_staging_webservers
   serial: "{{ rolling | default('100%') }}"
   remote_user: pulsys
   become: true
@@ -12,6 +12,33 @@
     - ../site_vars.yml
     - ../group_vars/figgy/vault.yml
     - ../group_vars/figgy/staging.yml
+    - ../group_vars/figgy/common.yml
+  roles:
+    - role: roles/figgy
+    # We need to watch NFS mounts without paying for it, Grafana will let us do
+    # that.
+    - role: prometheus.prometheus.node_exporter
+    - role: otel_collector
+      tags: otel
+    - role: beyla
+      tags: otel
+  post_tasks:
+    - name: tell everyone on slack you ran an ansible playbook
+      slack:
+        token: "{{ vault_pul_slack_token }}"
+        msg: "Ansible ran `{{ ansible_play_name }}` on {{ inventory_hostname }}"
+        channel: "{{ slack_alerts_channel }}"
+
+- name: build or update figgy staging worker boxes
+  hosts: figgy_staging_workers
+  serial: "{{ rolling | default('100%') }}"
+  remote_user: pulsys
+  become: true
+  vars_files:
+    - ../site_vars.yml
+    - ../group_vars/figgy/vault.yml
+    - ../group_vars/figgy/staging.yml
+    - ../group_vars/figgy/staging_workers.yml
     - ../group_vars/figgy/common.yml
   roles:
     - role: roles/sidekiq_worker
@@ -27,8 +54,8 @@
         - bulk
         - bulk_low
     - role: roles/figgy
+    - {role: roles/figgy_filewatcher_worker, when: inventory_hostname == 'figgy-worker-staging1.princeton.edu' }
     - role: roles/figgy_pubsub_worker
-    - role: roles/figgy_filewatcher_worker
     # We need to watch NFS mounts without paying for it, Grafana will let us do
     # that.
     - role: prometheus.prometheus.node_exporter
