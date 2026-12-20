@@ -55,6 +55,34 @@ corosync-quorumtool does not report `Quorate: Yes`.
 `proxmox_backup_days_to_keep` (30). Role defaults: schedule, timeouts, paths,
 commands, age version and checksum.
 
+## Comparing snapshots (optional)
+
+Nothing above needs an operator. To see what changed on a node, for example
+before and after a change window, run on your workstation:
+
+```sh
+bin/pve-config-backup-diff -i ~/.config/age/pve-config-backup.key --host lib-pvehpdc-stg03.princeton.edu
+```
+
+It reads the node's two latest snapshots straight from lib-bkpsvr
+(`ssh pulsys@lib-bkpsvr 'sudo -n ...'`), decrypts them in a private temporary
+directory, removes secret files, prints the diff and deletes everything. It
+runs on the workstation because only the age identity can decrypt the backups.
+`--from`/`--to` pick other snapshots; leave out `--host` for every node.
+
+key can be found on Lastpass with:
+
+```bash
+lpass show --notes 7539492605176355307 | pbcopy
+```
+
+To write it to a file for bin/pve-config-backup-diff -i and age -d -i, readable only by you:
+
+```bash
+(umask 077; mkdir -p ~/.config/age && lpass show --notes 7539492605176355307 > ~/.config/age/pve-config-backup.key)
+```
+
+
 ## Manual restore
 
 There is no restore automation. Restore by hand, one file at a time.
