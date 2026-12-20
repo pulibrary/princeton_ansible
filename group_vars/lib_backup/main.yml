@@ -17,11 +17,24 @@ backup_users:
     file_path_name: redis
     authorized_keys:
       - "{{ vault_bkpredis_authorized_key }}"
+  # Nightly encrypted Proxmox config backups from each pve-staging node
+  # (roles/proxmox_config_backup), one directory per node under /backup/proxmox/.
+  # Key only: the password is locked.
+  - name: bkpproxmox
+    password: "!"
+    file_path_name: proxmox
+    authorized_keys:
+      - "{{ vault_bkpproxmox_authorized_key }}"
 
 # Redis snapshots older than this are deleted from /backup/redis on this
 # server. The copies in Google Cloud Storage are kept by the bucket's own
 # lifecycle rules.
 redis_backup_days_to_keep: 14
+
+# Proxmox config backups older than this are deleted from /backup/proxmox by a
+# monthly cron job. The copies in Google Cloud Storage are kept by the bucket's
+# own lifecycle rules.
+proxmox_backup_days_to_keep: 30
 
 # Copy everything under /backup to Google Cloud Storage (roles/backup_gcs),
 # following the PostgreSQL gcsfuse pattern. Lands in

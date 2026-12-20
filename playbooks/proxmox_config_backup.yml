@@ -1,0 +1,38 @@
+---
+# Install the nightly Proxmox config backup (roles/proxmox_config_backup), the
+# same way as the Redis backups: a systemd timer on each node collects the
+# configuration read-only, encrypts it with age and copies it to
+# bkpproxmox@lib-bkpsvr:/backup/proxmox/<node>/, which lib-bkpsvr copies to
+# Google Cloud Storage. Set up lib-bkpsvr first (playbooks/lib_backup.yml).
+#
+# By default it runs against staging (pve-staging); pass -e runtime_env=sandbox
+# for the sandbox. Connect as you would for playbooks/proxmox.yml:
+#
+#   ansible-playbook playbooks/proxmox_config_backup.yml \
+#     --limit lib-pvehpdc-stg03.princeton.edu -e proxmox_ssh_user=<user> --check --diff
+#
+# Each node first runs a read-only guard: the run stops if
+# /etc/cron.d/proxmox-ha-affinity exists on any node.
+#
+# There is no restore play on purpose. See roles/proxmox_config_backup/README.md
+# for the manual restore procedure. Never restore /etc/cron.d or /etc/pve/ha.
+
+- name: Install the nightly Proxmox config backup, one node at a time
+  hosts: proxmox_servers_{{ runtime_env | default('staging') }}
+  remote_user: "{{ proxmox_ssh_user | default(proxmox_user | default('bootstrap')) }}"
+  become: true
+  gather_facts: false
+  serial: 1
+  vars_files:
+    - ../group_vars/proxmox/config_backup.yml
+
+  pre_tasks:
+    - name: Load the Proxmox secrets when present
+      ansible.builtin.include_vars: "{{ item }}"
+      with_first_found:
+        - files:
+            - ../group_vars/proxmox/vault.yml
+          skip: true
+
+  roles:
+    - role: proxmox_config_backup
