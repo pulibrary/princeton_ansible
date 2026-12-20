@@ -1,0 +1,125 @@
+---
+# Builds lib-proc-staging1: deploy user, libvips, and the CIFS mounts it
+# shares with figgy-worker-staging1.
+# Credential files come from roles/figgy/files (ansible-vault encrypted).
+#
+#   ansible-playbook -i inventory/all_projects/_orphans.ini playbooks/proc_staging.yml
+#   ... --tags mounts   # mounts only
+- name: Proc staging | deploy user, vips, and figgy mounts
+  hosts: "{{ proc_staging_hosts | default('lib-proc-staging1.princeton.edu') }}"
+  remote_user: pulsys
+  become: true
+  vars:
+    deploy_user_uid: 1001
+    proc_staging_credentials_dir: "{{ playbook_dir }}/../roles/figgy/files"
+    proc_staging_credentials:
+      - plum_mount.smb.credentials
+      - pudl.smb.credentials
+      - archives.smb.credentials
+      - archives_bd.smb.credentials
+      - maplab.smb.credentials
+      - studio.new.smb.credentials
+      - marquand.smb.credentials
+      - mendel.smb.credentials
+      - mudd.smb.credentials
+      - microforms.smb.credentials
+      - numis.smb.credentials
+      - illiad.smb.credentials
+      # geoserver.smb.credentials is not in the repo
+    proc_staging_mounts:
+      - {path: /mnt/diglibdata/hydra_binaries, src: //diglibdata1.princeton.edu/hydra/binaries, creds: plum_mount, gid: 33}
+      - {path: /mnt/diglibdata/pudl, src: //diglibdata1.princeton.edu/pudl, creds: pudl, gid: 33}
+      - {path: /mnt/hydra_sources/ingest_scratch, src: //diglibdata1.princeton.edu/hydra/binaries/ingest_scratch, creds: plum_mount, gid: 33}
+      - {path: /mnt/hydra_sources/pudl, src: //diglibdata1.princeton.edu/pudl, creds: pudl}
+      - {path: /mnt/hydra_sources/archives, src: //diglibdata1.princeton.edu/archives, creds: archives}
+      - {path: /mnt/hydra_sources/archives_bd, src: //diglibdata1.princeton.edu/archives_bd, creds: archives_bd}
+      - {path: /mnt/hydra_sources/maplab, src: //diglibdata1.princeton.edu/maplab, creds: maplab}
+      - {path: /mnt/hydra_sources/studio_new, src: //lib-dps-server.princeton.edu/studio, creds: studio.new}
+      - {path: /mnt/hydra_sources/marquand, src: //lib-dps-server.princeton.edu/marquand, creds: marquand}
+      - {path: /mnt/hydra_sources/mendel, src: //lib-dps-server.princeton.edu/mendel, creds: mendel}
+      - {path: /mnt/hydra_sources/mudd, src: //lib-dps-server.princeton.edu/mudd, creds: mudd}
+      - {path: /mnt/hydra_sources/microforms, src: //lib-dps-server.princeton.edu/microforms, creds: microforms}
+      - {path: /mnt/hydra_sources/music, src: //diglibdata1.princeton.edu/music, creds: plum_mount, gid: 33}
+      - {path: /mnt/hydra_sources/numismatics, src: //diglibdata1.princeton.edu/numismatics, creds: numis, gid: 33}
+      - {path: /mnt/geoserver/figgy_geo_data, src: //geoserv1.princeton.edu/figgy_geo_data, creds: geoserver}
+      - {path: /mnt/illiad/images, src: //lib-illsql.princeton.edu/images, creds: illiad, gid: 33}
+      - {path: /mnt/illiad/ocr_scan, src: //lib-illsql.princeton.edu/ocr_scan, creds: illiad, gid: 33}
+      - {path: /mnt/illiad/cdl_scans, src: //lib-illsql.princeton.edu/cdl_scans, creds: illiad, gid: 33}
+  pre_tasks:
+    # deploy was created by hand as 1051 because vm-builds starts at 1050; figgy-worker-staging1 uses 1001.
+    # Record the old ids so files outside /home/deploy can be re-owned.
+    - name: Proc staging | look up existing deploy user
+      ansible.builtin.getent:
+        database: passwd
+        key: deploy
+        fail_key: false
+
+    - name: Proc staging | record old deploy uid/gid
+      ansible.builtin.set_fact:
+        proc_staging_old_uid: "{{ ansible_facts.getent_passwd.deploy[1] | default('') if ansible_facts.getent_passwd.deploy else '' }}"
+        proc_staging_old_gid: "{{ ansible_facts.getent_passwd.deploy[2] | default('') if ansible_facts.getent_passwd.deploy else '' }}"
+
+    - name: Proc staging | refuse to renumber while deploy has processes
+      ansible.builtin.command: pgrep -u deploy
+      register: proc_staging_deploy_procs
+      changed_when: false
+      check_mode: false
+      failed_when: proc_staging_deploy_procs.rc == 0
+      when:
+        - proc_staging_old_uid | length > 0
+        - proc_staging_old_uid | int != deploy_user_uid | int
+
+  roles:
+    - role: roles/deploy_user
+    - role: roles/vips
+  tasks:
+    # usermod -u only re-owns /home/deploy; fix everything else on the root fs.
+    # -xdev keeps find off the CIFS mounts.
+    - name: Proc staging | re-own files left with the old deploy uid/gid
+      ansible.builtin.shell: |
+        find / -xdev -uid {{ proc_staging_old_uid }} -exec chown -h {{ deploy_user_uid }} {} +
+        find / -xdev -gid {{ proc_staging_old_gid }} -exec chgrp -h {{ deploy_user_uid }} {} +
+      changed_when: true
+      when:
+        - proc_staging_old_uid | length > 0
+        - proc_staging_old_uid | int != deploy_user_uid | int
+
+    - name: Proc staging | install cifs-utils
+      ansible.builtin.apt:
+        name: cifs-utils
+        state: present
+      tags: mounts
+
+    - name: Proc staging | copy smb credentials
+      ansible.builtin.copy:
+        src: "{{ proc_staging_credentials_dir }}/{{ item }}"
+        dest: "/etc/{{ item }}"
+        owner: root
+        group: root
+        mode: "0600"
+      loop: "{{ proc_staging_credentials }}"
+      no_log: true
+      tags: mounts
+
+    - name: Proc staging | create mount points
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        mode: "0755"
+      loop: "{{ proc_staging_mounts }}"
+      loop_control:
+        label: "{{ item.path }}"
+      tags: mounts
+
+    - name: Proc staging | mount cifs shares
+      ansible.posix.mount:
+        path: "{{ item.path }}"
+        src: "{{ item.src }}"
+        fstype: cifs
+        opts: >-
+          credentials=/etc/{{ item.creds }}.smb.credentials,uid={{ deploy_user_uid }}{{ (',gid=' ~ item.gid) if item.gid is defined else '' }}
+        state: mounted
+      loop: "{{ proc_staging_mounts }}"
+      loop_control:
+        label: "{{ item.path }}"
+      tags: mounts
