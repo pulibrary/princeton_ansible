@@ -44,7 +44,7 @@ Installed by `playbooks/proxmox_config_backup.yml` (`serial: 1`, no handlers).
 ```
 
 A node's `config.db` is marked stale when the node is in
-`proxmox_config_backup_stale_hosts` (the NS nodes), corosync is not active, or
+`proxmox_config_backup_stale_hosts` (empty today), corosync is not active, or
 corosync-quorumtool does not report `Quorate: Yes`.
 
 ## Settings
@@ -93,7 +93,7 @@ recreated by hand with `ha-manager` after the cluster is quorate and healthy.
 
 1. Pick the snapshot and node; read its `MANIFEST.txt`. Prefer a snapshot
    with `quorate: yes`, `config.db stale: no` and no failures for the files
-   you need. Do not use a stale `config.db` (NS nodes) as a source for
+   you need. Do not use a stale `config.db` as a source for
    cluster-wide config.
 2. Copy it from lib-bkpsvr, then decrypt and unpack on your workstation, in a
    private directory:
