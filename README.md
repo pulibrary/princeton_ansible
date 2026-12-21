@@ -228,6 +228,7 @@ You can run individual molecule commands for faster development:
 # Run these with vault variables unset
 env -u ANSIBLE_VAULT_IDENTITY_LIST -u ANSIBLE_VAULT_PASSWORD_FILE molecule lint
 env -u ANSIBLE_VAULT_IDENTITY_LIST -u ANSIBLE_VAULT_PASSWORD_FILE molecule converge
+# if there is more than one scenario, run molecule converge --all, or run just the scenario you want with the `-s` flag
 env -u ANSIBLE_VAULT_IDENTITY_LIST -u ANSIBLE_VAULT_PASSWORD_FILE molecule verify
 ```
 
