@@ -1,0 +1,646 @@
+# SPDX-License-Identifier: MIT-0
+---
+# Read-only upgrade preflight (playbooks/signoz_preflight.yml). It changes
+# nothing in the cluster, in ClickHouse or on the host: every command is a
+# get, a SELECT, a zkServer.sh status, a helm list/get/template, or a stat.
+# It collects everything first and fails once at the end, listing every
+# reason, so one run gives the whole picture. See UPGRADE-0.156.md.
+
+- name: Preflight | Reset findings
+  ansible.builtin.set_fact:
+    signoz_pf_failures: []
+    signoz_pf_unknown: []
+    signoz_pf_report: {}
+
+# ---- Versions --------------------------------------------------------------
+
+- name: Preflight | Read the Helm release
+  ansible.builtin.command:
+    argv: ["{{ signoz_microk8s_bin }}", helm3, list, --namespace, "{{ signoz_namespace }}", --filter, "^{{ signoz_release_name }}$", --output, json]
+  register: signoz_pf_release
+  changed_when: false
+  check_mode: false
+
+- name: Preflight | Read pods
+  ansible.builtin.command:
+    argv: ["{{ signoz_microk8s_bin }}", kubectl, --request-timeout=30s, -n, "{{ signoz_namespace }}", get, pods, -o, json]
+  register: signoz_pf_pods_raw
+  changed_when: false
+  check_mode: false
+
+- name: Preflight | Summarise versions and pod health
+  ansible.builtin.set_fact:
+    signoz_pf_release_info: "{{ signoz_pf_release.stdout | from_json | first | default({}) }}"
+    signoz_pf_pods: >-
+      {%- set out = [] -%}
+      {%- for p in (signoz_pf_pods_raw.stdout | from_json)['items'] -%}
+      {%- set cs = p.status.containerStatuses | default([]) -%}
+      {%- set ready = (p.status.conditions | default([]) | selectattr('type', 'equalto', 'Ready') | map(attribute='status') | first | default('False')) -%}
+      {%- set _ = out.append({
+            'name': p.metadata.name,
+            'phase': p.status.phase | default(''),
+            'ready': ready == 'True',
+            'owner': (p.metadata.ownerReferences | default([{}]) | first).kind | default(''),
+            'restarts': cs | map(attribute='restartCount') | sum,
+            'last_terminated': cs | map(attribute='lastState') | map('dict2items') | flatten
+                               | selectattr('key', 'equalto', 'terminated') | map(attribute='value.reason') | list,
+            'images': cs | map(attribute='image') | list,
+            'node': p.spec.nodeName | default('')}) -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Preflight | Record pods that are not ready
+  ansible.builtin.set_fact:
+    signoz_pf_failures: "{{ signoz_pf_failures + ['pod not ready: ' ~ item.name ~ ' (' ~ item.phase ~ ')'] }}"
+  loop: "{{ signoz_pf_pods | rejectattr('owner', 'equalto', 'Job') | rejectattr('ready') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Preflight | Record pods killed for memory
+  ansible.builtin.set_fact:
+    signoz_pf_failures: "{{ signoz_pf_failures + ['OOMKilled since last start: ' ~ item.name] }}"
+  loop: "{{ signoz_pf_pods | selectattr('last_terminated', 'contains', 'OOMKilled') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# ---- Migration jobs ---------------------------------------------------------
+
+- name: Preflight | Read Jobs
+  ansible.builtin.command:
+    argv: ["{{ signoz_microk8s_bin }}", kubectl, --request-timeout=30s, -n, "{{ signoz_namespace }}", get, jobs, -o, json]
+  register: signoz_pf_jobs_raw
+  changed_when: false
+  check_mode: false
+
+- name: Preflight | Record unfinished or failed Jobs
+  ansible.builtin.set_fact:
+    signoz_pf_failures: "{{ signoz_pf_failures + ['job not complete: ' ~ item.metadata.name] }}"
+  loop: >-
+    {{ (signoz_pf_jobs_raw.stdout | from_json)['items']
+       | rejectattr('status.succeeded', 'defined') | list }}
+  loop_control:
+    label: "{{ item.metadata.name }}"
+
+# ---- Storage ---------------------------------------------------------------
+
+- name: Preflight | Read PVCs
+  ansible.builtin.command:
+    argv: ["{{ signoz_microk8s_bin }}", kubectl, --request-timeout=30s, -n, "{{ signoz_namespace }}", get, pvc, -o, json]
+  register: signoz_pf_pvc_raw
+  changed_when: false
+  check_mode: false
+
+- name: Preflight | Read PVs
+  ansible.builtin.command:
+    argv: ["{{ signoz_microk8s_bin }}", kubectl, --request-timeout=30s, get, pv, -o, json]
+  register: signoz_pf_pv_raw
+  changed_when: false
+  check_mode: false
+
+- name: Preflight | Summarise PVCs and their PVs
+  ansible.builtin.set_fact:
+    signoz_pf_pvcs: >-
+      {%- set pvs = (signoz_pf_pv_raw.stdout | from_json)['items'] -%}
+      {%- set out = [] -%}
+      {%- for c in (signoz_pf_pvc_raw.stdout | from_json)['items'] -%}
+      {%- set pv = pvs | selectattr('metadata.name', 'equalto', c.spec.volumeName | default('')) | first | default({}) -%}
+      {%- set _ = out.append({
+            'name': c.metadata.name,
+            'phase': c.status.phase | default(''),
+            'storage_class': c.spec.storageClassName | default(''),
+            'request': c.spec.resources.requests.storage | default(''),
+            'capacity': (c.status.capacity | default({})).storage | default(''),
+            'volume': c.spec.volumeName | default(''),
+            'reclaim_policy': (pv.spec | default({})).persistentVolumeReclaimPolicy | default('unknown')}) -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Preflight | Record PVCs that are unbound or not retained
+  ansible.builtin.set_fact:
+    signoz_pf_failures: >-
+      {{ signoz_pf_failures + ['PVC ' ~ item.name ~ ': phase ' ~ item.phase ~ ', reclaim ' ~ item.reclaim_policy] }}
+  loop: "{{ signoz_pf_pvcs }}"
+  loop_control:
+    label: "{{ item.name }}"
+  # The NFS provisioner's own policy applies to the ZooKeeper and SigNoz
+  # volumes; the ClickHouse volume and anything in signoz_preflight_retain_pvcs
+  # must be Retain.
+  when: >-
+    item.phase != 'Bound'
+    or ((item.name == signoz_clickhouse_local_pvc_name | default('')
+         or item.name in signoz_preflight_retain_pvcs)
+        and item.reclaim_policy != 'Retain')
+
+# ---- ClickHouse ------------------------------------------------------------
+
+- name: Preflight | Query ClickHouse
+  ansible.builtin.command:
+    argv: >-
+      {{ signoz_clickhouse_client_argv
+         + ['--output_format_json_quote_64bit_integers=0', '--query', item.value ~ ' FORMAT JSON'] }}
+  register: signoz_pf_ch
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  loop: "{{ signoz_preflight_clickhouse_queries | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+# A query that failed gives none, which the checks below treat as unknown
+# or as a failure; never as healthy.
+- name: Preflight | Parse ClickHouse results
+  ansible.builtin.set_fact:
+    signoz_pf_data: >-
+      {%- set out = {} -%}
+      {%- for r in signoz_pf_ch.results -%}
+      {%- set _ = out.update({r.item.key: (r.stdout | from_json).data if r.rc == 0 else none}) -%}
+      {%- endfor -%}
+      {{ out }}
+    signoz_pf_q_errors: "{{ signoz_pf_ch.results | rejectattr('rc', 'equalto', 0) | map(attribute='item.key') | list }}"
+
+- name: Preflight | Record ClickHouse queries that could not run
+  ansible.builtin.set_fact:
+    signoz_pf_unknown: "{{ signoz_pf_unknown + ['ClickHouse query failed: ' ~ item] }}"
+  loop: "{{ signoz_pf_q_errors | difference(['backups']) }}"
+
+- name: Preflight | Read pending SigNoz schema migrations
+  ansible.builtin.command:
+    argv: >-
+      {{ signoz_clickhouse_client_argv + ['--query',
+         (signoz_pf_data.migration_tables | map(attribute='database')
+          | map('regex_replace', '^(.*)$', "SELECT '\1' AS database, migration_id, status FROM \1.schema_migrations_v2 FINAL WHERE status != 'finished'")
+          | join(' UNION ALL ')) ~ ' FORMAT JSON'] }}
+  register: signoz_pf_migrations
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  when: signoz_pf_data.migration_tables | default([], true) | length > 0
+
+- name: Preflight | Evaluate ClickHouse health
+  vars:
+    disk: "{{ (signoz_pf_data.disks | default([], true) | selectattr('name', 'equalto', 'default') | first) | default({}) }}"
+    total: "{{ disk.total_space | default(0) | int }}"
+    free: "{{ disk.free_space | default(0) | int }}"
+    used: "{{ total | int - free | int }}"
+    largest_part: "{{ (signoz_pf_data.largest_part | default([{}], true) | first).bytes | default(0) | int }}"
+    parts_to_delay: "{{ (signoz_pf_data.parts_to_delay_insert | default([{}], true) | first).value | default(0) | int }}"
+    worst_partition: "{{ signoz_pf_data.parts_per_partition | default([{}], true) | first | default({}) }}"
+    pending_migrations: >-
+      {{ ((signoz_pf_migrations.stdout | default('{}', true) | from_json).data | default([]))
+         if (signoz_pf_migrations.rc | default(0)) == 0 else none }}
+  ansible.builtin.set_fact:
+    signoz_pf_disk:
+      total_bytes: "{{ total | int }}"
+      free_bytes: "{{ free | int }}"
+      used_bytes: "{{ used | int }}"
+      used_percent: "{{ ((used | int) * 100 / (total | int)) | round(1) if total | int > 0 else 'unknown' }}"
+      largest_active_part_bytes: "{{ largest_part | int }}"
+      # A merge writes its result before the source parts are dropped.
+      merge_reserve_bytes: "{{ (largest_part | int) * (signoz_preflight_merge_reserve_factor | float) | int }}"
+    signoz_pf_failures: >-
+      {{ signoz_pf_failures
+         + (['ClickHouse does not answer: no disk information'] if total | int == 0 else [])
+         + (signoz_pf_data.replicas | default([], true) | selectattr('is_readonly', 'equalto', 1)
+            | map(attribute='table') | map('regex_replace', '^', 'read-only replica: ') | list)
+         + (signoz_pf_data.replicas | default([], true) | selectattr('is_session_expired', 'equalto', 1)
+            | map(attribute='table') | map('regex_replace', '^', 'expired ZooKeeper session: ') | list)
+         + (signoz_pf_data.replicas | default([], true) | selectattr('queue_size', 'gt', signoz_preflight_max_replication_queue)
+            | map(attribute='table') | map('regex_replace', '^', 'replication queue backlog: ') | list)
+         + (['ZooKeeper unreachable from ClickHouse'] if signoz_pf_data.zookeeper_root is none else [])
+         + (signoz_pf_data.mutations | default([], true)
+            | map(attribute='table') | map('regex_replace', '^', 'unfinished mutation on ') | list)
+         + (['distributed DDL queue not empty: ' ~ (signoz_pf_data.ddl_queue | length)]
+            if signoz_pf_data.ddl_queue | default([], true) | length > 0 else [])
+         + (['schema migrations not finished: ' ~ (pending_migrations | map(attribute='database') | unique | join(', '))]
+            if pending_migrations is not none and pending_migrations | length > 0 else [])
+         + (['merge running longer than ' ~ signoz_preflight_max_merge_seconds ~ ' s']
+            if signoz_pf_data.merges | default([], true) | selectattr('elapsed', 'gt', signoz_preflight_max_merge_seconds) | list | length > 0 else [])
+         + (['partition ' ~ worst_partition.database | default('') ~ '.' ~ worst_partition.table | default('') ~ ' ' ~ worst_partition.partition | default('')
+             ~ ' has ' ~ worst_partition.parts | default(0) ~ ' active parts (half of parts_to_delay_insert is ' ~ ((parts_to_delay | int) // 2) ~ ')']
+            if parts_to_delay | int > 0 and worst_partition.parts | default(0) | int > (parts_to_delay | int) // 2 else []) }}
+    signoz_pf_unknown: >-
+      {{ signoz_pf_unknown
+         + (['schema migration status could not be read'] if pending_migrations is none else []) }}
+
+# ---- Ingestion freshness ---------------------------------------------------
+
+- name: Preflight | Evaluate ingestion freshness
+  vars:
+    lags: "{{ signoz_pf_data.freshness | default([{}], true) | first }}"
+  ansible.builtin.set_fact:
+    signoz_pf_freshness: "{{ lags }}"
+    signoz_pf_failures: >-
+      {%- set out = [] -%}
+      {%- for signal in ['logs', 'traces', 'metrics'] -%}
+      {%- set lag = lags[signal ~ '_lag_seconds'] | default(none) -%}
+      {%- if lag is none or lag | int > signoz_preflight_max_ingestion_lag_seconds | int -%}
+      {%- set _ = out.append(signal ~ ' ingestion stale or absent (lag ' ~ (lag if lag is not none else 'unknown') ~ ' s)') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ signoz_pf_failures + out }}
+
+# ---- JSON log body dual ingestion: measured, never assumed -------------------
+
+- name: Preflight | Estimate the extra disk for JSON log bodies
+  vars:
+    # Newest first; the first row is today, still filling.
+    body_rows: "{{ signoz_pf_data.logs_body_by_day | default([], true) }}"
+    full_days: "{{ body_rows[1:] }}"
+    dual_days: "{{ full_days | selectattr('body_json', 'gt', 0) | list }}"
+    retained_days: "{{ body_rows | length }}"
+    daily_body: "{{ ((full_days | map(attribute='body') | sum) / (full_days | length)) | int if full_days | length > 0 else 0 }}"
+    # Only days written entirely with dual ingestion on give a ratio.
+    measured_ratio: >-
+      {{ ((dual_days | map(attribute='body_json') | sum) / (dual_days | map(attribute='body') | sum)) | round(3)
+         if dual_days | length > 0 and (dual_days | map(attribute='body') | sum) > 0 else '' }}
+    ratio: "{{ signoz_preflight_json_body_ratio | string if signoz_preflight_json_body_ratio | string | length > 0 else measured_ratio }}"
+  ansible.builtin.set_fact:
+    signoz_pf_json:
+      retained_days: "{{ retained_days | int }}"
+      daily_body_compressed_bytes: "{{ daily_body | int }}"
+      body_compressed_bytes_retained: "{{ body_rows | map(attribute='body') | sum }}"
+      dual_ingestion_full_days: "{{ dual_days | length }}"
+      ratio_measured_here: "{{ measured_ratio if measured_ratio | string | length > 0 else 'not measurable: no full day of dual ingestion' }}"
+      ratio_used: "{{ ratio if ratio | string | length > 0 else 'unknown' }}"
+      # Steady state, once every retained day carries both bodies.
+      estimated_additional_bytes: >-
+        {{ ((daily_body | int) * (retained_days | int) * (ratio | float)) | int if ratio | string | length > 0 else 'unknown' }}
+
+- name: Preflight | Record an unknown JSON body estimate
+  ansible.builtin.set_fact:
+    signoz_pf_failures: >-
+      {{ signoz_pf_failures + ['JSON log body ratio unknown: measure it in staging (UPGRADE-0.156.md, Phase C) and pass signoz_preflight_json_body_ratio'] }}
+  when:
+    - signoz_pf_json.estimated_additional_bytes == 'unknown'
+    - signoz_preflight_require_json_ratio | bool
+
+- name: Preflight | Evaluate disk headroom
+  vars:
+    extra: "{{ signoz_pf_json.estimated_additional_bytes if signoz_pf_json.estimated_additional_bytes != 'unknown' else 0 }}"
+    projected: "{{ (signoz_pf_disk.used_bytes | int) + (extra | int) + (signoz_pf_disk.merge_reserve_bytes | int) }}"
+    limit: "{{ ((signoz_pf_disk.total_bytes | int) * (signoz_preflight_max_projected_used_percent | float) / 100) | int }}"
+    free_floor: "{{ (signoz_checkmk_clickhouse_disk_free_crit_gib | int) * 1073741824 }}"
+  ansible.builtin.set_fact:
+    signoz_pf_disk: >-
+      {{ signoz_pf_disk | combine({
+           'projected_used_bytes': projected | int,
+           'projected_limit_bytes': limit | int,
+           'deficit_bytes': [0, (projected | int) - (limit | int)] | max,
+           'json_estimate_included': signoz_pf_json.estimated_additional_bytes != 'unknown'}) }}
+    signoz_pf_failures: >-
+      {{ signoz_pf_failures
+         + (['disk: projected use ' ~ ((projected | int) / 1073741824) | round(1) ~ ' GiB exceeds '
+             ~ signoz_preflight_max_projected_used_percent ~ '% of ' ~ ((signoz_pf_disk.total_bytes | int) / 1073741824) | round(1)
+             ~ ' GiB by ' ~ (((projected | int) - (limit | int)) / 1073741824) | round(1) ~ ' GiB']
+            if (projected | int) > (limit | int) else [])
+         + (['disk: free ' ~ ((signoz_pf_disk.free_bytes | int) / 1073741824) | round(1) ~ ' GiB is below the '
+             ~ signoz_checkmk_clickhouse_disk_free_crit_gib ~ ' GiB floor']
+            if (signoz_pf_disk.free_bytes | int) < (free_floor | int) else []) }}
+
+# ---- Backups ---------------------------------------------------------------
+
+- name: Preflight | Evaluate the ClickHouse backup
+  vars:
+    backups: "{{ signoz_pf_data.backups | default([], true) }}"
+    named: >-
+      {{ backups | selectattr('name', 'search', signoz_preflight_clickhouse_backup_match) | list
+         if signoz_preflight_clickhouse_backup_match | length > 0 else backups }}
+  ansible.builtin.set_fact:
+    signoz_pf_backup: "{{ named | first | default({}) }}"
+    signoz_pf_failures: >-
+      {{ signoz_pf_failures
+         + (['no ClickHouse BACKUP_CREATED in system.backup_log within ' ~ signoz_preflight_backup_max_age_hours ~ ' h'
+             ~ (' matching ' ~ signoz_preflight_clickhouse_backup_match if signoz_preflight_clickhouse_backup_match | length > 0 else '')]
+            if named | length == 0 else []) }}
+
+- name: Preflight | Stat the SigNoz SQLite backup
+  ansible.builtin.stat:
+    path: "{{ signoz_preflight_sqlite_backup_path }}"
+    get_checksum: true
+    checksum_algorithm: sha256
+  register: signoz_pf_sqlite_backup
+  when: signoz_preflight_sqlite_backup_path | length > 0
+
+- name: Preflight | Evaluate the SigNoz SQLite backup and restore test
+  vars:
+    st: "{{ signoz_pf_sqlite_backup.stat | default({}) }}"
+    age_hours: "{{ ((now(utc=true).timestamp() - (st.mtime | default(0) | float)) / 3600) | round(1) }}"
+  ansible.builtin.set_fact:
+    signoz_pf_failures: >-
+      {{ signoz_pf_failures
+         + (['no SigNoz SQLite backup given (signoz_preflight_sqlite_backup_path)'] if signoz_preflight_sqlite_backup_path | length == 0 else [])
+         + (['SigNoz SQLite backup missing or empty: ' ~ signoz_preflight_sqlite_backup_path]
+            if signoz_preflight_sqlite_backup_path | length > 0 and (not st.exists | default(false) or st.size | default(0) == 0) else [])
+         + (['SigNoz SQLite backup older than ' ~ signoz_preflight_backup_max_age_hours ~ ' h (' ~ age_hours ~ ' h)']
+            if st.exists | default(false) and (age_hours | float) > (signoz_preflight_backup_max_age_hours | float) else [])
+         + (['SigNoz SQLite backup sha256 does not match signoz_preflight_sqlite_backup_sha256']
+            if st.exists | default(false) and signoz_preflight_sqlite_backup_sha256 | length > 0
+               and st.checksum | default('') != signoz_preflight_sqlite_backup_sha256 else [])
+         + (['restore of both backups not verified (signoz_preflight_backup_restore_verified)']
+            if not signoz_preflight_backup_restore_verified | bool else []) }}
+
+# ---- ZooKeeper -------------------------------------------------------------
+
+- name: Preflight | Read ZooKeeper member status
+  ansible.builtin.command:
+    argv: ["{{ signoz_microk8s_bin }}", kubectl, --request-timeout=30s, -n, "{{ signoz_namespace }}", exec, "{{ item }}", --, zkServer.sh, status]
+  register: signoz_pf_zk
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  loop: "{{ signoz_pf_pods | map(attribute='name') | select('match', signoz_release_name ~ '-zookeeper-[0-9]+$') | list }}"
+
+- name: Preflight | Evaluate ZooKeeper quorum
+  vars:
+    modes: >-
+      {%- set out = {} -%}
+      {%- for r in signoz_pf_zk.results | default([]) -%}
+      {%- set m = r.stdout | default('') | regex_search('Mode: (\\w+)', '\\1') -%}
+      {%- set _ = out.update({r.item: (m | first) if m else 'down'}) -%}
+      {%- endfor -%}
+      {{ out }}
+  ansible.builtin.set_fact:
+    signoz_pf_zk_modes: "{{ modes }}"
+    signoz_pf_failures: >-
+      {{ signoz_pf_failures
+         + (['ZooKeeper: expected 1 leader and ' ~ (signoz_preflight_zookeeper_members | int - 1) ~ ' followers, found ' ~ modes]
+            if modes.values() | select('equalto', 'leader') | list | length != 1
+               or modes.values() | select('equalto', 'follower') | list | length != signoz_preflight_zookeeper_members | int - 1 else []) }}
+
+# ---- Collector -------------------------------------------------------------
+
+- name: Preflight | Find the collector pods
+  ansible.builtin.set_fact:
+    signoz_pf_collectors: "{{ signoz_pf_pods | map(attribute='name') | select('match', signoz_collector_deployment ~ '-') | list }}"
+
+- name: Preflight | Read collector telemetry (first sample)
+  ansible.builtin.command:
+    argv:
+      - "{{ signoz_microk8s_bin }}"
+      - kubectl
+      - --request-timeout=30s
+      - get
+      - --raw
+      - "/api/v1/namespaces/{{ signoz_namespace }}/pods/{{ item }}:8888/proxy/metrics"
+  register: signoz_pf_col1
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  loop: "{{ signoz_pf_collectors }}"
+
+- name: Preflight | Wait between collector samples
+  ansible.builtin.wait_for:
+    timeout: "{{ signoz_preflight_collector_sample_seconds }}"
+  check_mode: false
+
+- name: Preflight | Read collector telemetry (second sample)
+  ansible.builtin.command:
+    argv:
+      - "{{ signoz_microk8s_bin }}"
+      - kubectl
+      - --request-timeout=30s
+      - get
+      - --raw
+      - "/api/v1/namespaces/{{ signoz_namespace }}/pods/{{ item }}:8888/proxy/metrics"
+  register: signoz_pf_col2
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  loop: "{{ signoz_pf_collectors }}"
+
+- name: Preflight | Read collector retry log lines
+  ansible.builtin.shell: >-
+    set -o pipefail;
+    {{ signoz_microk8s_bin }} kubectl -n {{ signoz_namespace }} logs {{ item }} -c collector --since={{ signoz_preflight_log_window }}
+    | grep -Eic 'will retry|sending queue is full|Dropping data|context deadline exceeded' || true
+  args:
+    executable: /bin/bash
+  register: signoz_pf_col_logs
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  loop: "{{ signoz_pf_collectors }}"
+
+- name: Preflight | Evaluate the collector
+  vars:
+    prom_re_parts:
+      - '^(otelcol_exporter_(?:queue_size|queue_capacity|send_failed_\w+|enqueue_failed_\w+)'
+      - '|otelcol_process_memory_rss|otelcol_process_cpu_seconds)'
+      - '(?:\{[^}]*\})? ([0-9.eE+-]+)$'
+    # Prometheus text from every collector pod, summed per metric name.
+    samples: >-
+      {%- set out = [] -%}
+      {%- for r in [signoz_pf_col1, signoz_pf_col2] -%}
+      {%- set totals = {} -%}
+      {%- for line in (r.results | default([]) | map(attribute='stdout') | join("\n")).split("\n") -%}
+      {%- set m = line | regex_search(prom_re_parts | join, '\\1', '\\2') -%}
+      {%- if m -%}
+      {%- set _ = totals.update({m[0]: (totals[m[0]] | default(0) | float) + (m[1] | float)}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- set _ = out.append(totals) -%}
+      {%- endfor -%}
+      {{ out }}
+    s1: "{{ samples[0] }}"
+    s2: "{{ samples[1] }}"
+    failed_increase: >-
+      {%- set out = {} -%}
+      {%- for k, v in s2.items() if 'failed' in k -%}
+      {%- set _ = out.update({k: (v | float) - (s1[k] | default(0) | float)}) -%}
+      {%- endfor -%}
+      {{ out }}
+  ansible.builtin.set_fact:
+    signoz_pf_collector:
+      pods: "{{ signoz_pf_collectors }}"
+      telemetry_read: >-
+        {{ signoz_pf_collectors | length > 0
+           and signoz_pf_col2.results | default([]) | selectattr('rc', 'equalto', 0) | list | length == signoz_pf_collectors | length }}
+      queue_size: "{{ s2.otelcol_exporter_queue_size | default('unknown') }}"
+      queue_capacity: "{{ s2.otelcol_exporter_queue_capacity | default('unknown') }}"
+      failed_counters_since_start: "{{ dict(s2 | dict2items | selectattr('key', 'search', 'failed') | items2dict) }}"
+      failed_increase_over_sample: "{{ failed_increase }}"
+      rss_bytes_now: "{{ s2.otelcol_process_memory_rss | default('unknown') }}"
+      cpu_cores_over_sample: >-
+        {{ (((s2.otelcol_process_cpu_seconds | default(0) | float) - (s1.otelcol_process_cpu_seconds | default(0) | float))
+            / (signoz_preflight_collector_sample_seconds | float)) | round(2) }}
+      sample_seconds: "{{ signoz_preflight_collector_sample_seconds }}"
+      retry_or_drop_log_lines: "{{ signoz_pf_col_logs.results | default([]) | map(attribute='stdout') | map('int') | sum }}"
+    signoz_pf_failures: >-
+      {{ signoz_pf_failures
+         + (['collector telemetry unreadable on port 8888']
+            if signoz_pf_collectors | length == 0
+               or signoz_pf_col2.results | default([]) | selectattr('rc', 'equalto', 0) | list | length != signoz_pf_collectors | length else [])
+         + (['collector queue at ' ~ s2.otelcol_exporter_queue_size ~ ' of ' ~ s2.otelcol_exporter_queue_capacity]
+            if (s2.otelcol_exporter_queue_capacity | default(0) | float) > 0
+               and (s2.otelcol_exporter_queue_size | default(0) | float)
+                   >= (s2.otelcol_exporter_queue_capacity | float) * (signoz_alert_queue_utilization_ratio | float) else [])
+         + (failed_increase | dict2items | selectattr('value', 'gt', 0) | map(attribute='key')
+            | map('regex_replace', '^', 'collector counter rose during the sample: ') | list) }}
+
+# ---- Resource usage (current; peaks are not available here) -----------------
+
+- name: Preflight | Read pod CPU and memory from metrics-server
+  ansible.builtin.command:
+    argv: ["{{ signoz_microk8s_bin }}", kubectl, --request-timeout=30s, get, --raw, "/apis/metrics.k8s.io/v1beta1/namespaces/{{ signoz_namespace }}/pods"]
+  register: signoz_pf_metrics
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Preflight | Summarise CPU and memory
+  ansible.builtin.set_fact:
+    signoz_pf_usage: >-
+      {{ (signoz_pf_metrics.stdout | from_json)['items']
+         | map(attribute='containers') | flatten
+         | items2dict(key_name='name', value_name='usage') if signoz_pf_metrics.rc == 0 else
+         'metrics-server unavailable: read CPU and peak memory from SigNoz infrastructure metrics (UPGRADE-0.156.md, Phase C)' }}
+    signoz_pf_usage_by_pod: >-
+      {{ (signoz_pf_metrics.stdout | from_json)['items']
+         | map(attribute='metadata.name')
+         | zip((signoz_pf_metrics.stdout | from_json)['items'] | map(attribute='containers'))
+         | list if signoz_pf_metrics.rc == 0 else [] }}
+
+# ---- Rendered manifests: nothing may touch retained storage ----------------
+
+- name: Preflight | Read the deployed manifest
+  ansible.builtin.command:
+    argv: ["{{ signoz_microk8s_bin }}", helm3, get, manifest, "{{ signoz_release_name }}", --namespace, "{{ signoz_namespace }}"]
+  register: signoz_pf_manifest_now
+  changed_when: false
+  check_mode: false
+
+- name: Preflight | Render the target manifest
+  ansible.builtin.command:
+    argv:
+      - "{{ signoz_microk8s_bin }}"
+      - helm3
+      - template
+      - "{{ signoz_release_name }}"
+      - signoz
+      - --repo
+      - "{{ signoz_chart_repo_url }}"
+      - --version
+      - "{{ signoz_chart_version }}"
+      - --namespace
+      - "{{ signoz_namespace }}"
+      - --values
+      - "-"
+    stdin: "{{ lookup('ansible.builtin.template', 'signoz-values.yaml.j2') }}"
+  register: signoz_pf_manifest_target
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Preflight | Split the manifests into hooks and resources
+  vars:
+    split: >-
+      {%- set out = {'now': [], 'tgt': [], 'tgt_hooks': []} -%}
+      {%- for d in signoz_pf_manifest_now.stdout | from_yaml_all | select -%}
+      {%- if 'helm.sh/hook' not in (d.metadata.annotations | default({}, true)) -%}{%- set _ = out.now.append(d) -%}{%- endif -%}
+      {%- endfor -%}
+      {%- for d in signoz_pf_manifest_target.stdout | from_yaml_all | select -%}
+      {%- if 'helm.sh/hook' in (d.metadata.annotations | default({}, true)) -%}{%- set _ = out.tgt_hooks.append(d) -%}
+      {%- else -%}{%- set _ = out.tgt.append(d) -%}{%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+  ansible.builtin.set_fact:
+    signoz_pf_docs: "{{ split }}"
+  no_log: true
+
+- name: Preflight | Compare storage and immutable fields
+  vars:
+    now_docs: "{{ signoz_pf_docs.now }}"
+    tgt_docs: "{{ signoz_pf_docs.tgt }}"
+    chi_now: "{{ now_docs | selectattr('kind', 'equalto', 'ClickHouseInstallation') | first | default({}) }}"
+    chi_tgt: "{{ tgt_docs | selectattr('kind', 'equalto', 'ClickHouseInstallation') | first | default({}) }}"
+    sts_diffs: >-
+      {%- set out = [] -%}
+      {%- for a in now_docs | selectattr('kind', 'equalto', 'StatefulSet') -%}
+      {%- set b = tgt_docs | selectattr('kind', 'equalto', 'StatefulSet') | selectattr('metadata.name', 'equalto', a.metadata.name) | first | default(none) -%}
+      {%- if b is none -%}
+      {%- set _ = out.append('StatefulSet ' ~ a.metadata.name ~ ' would be deleted') -%}
+      {%- else -%}
+      {%- for f in ['selector', 'serviceName', 'volumeClaimTemplates', 'podManagementPolicy'] -%}
+      {%- if a.spec[f] | default(none) != b.spec[f] | default(none) -%}
+      {%- set _ = out.append('StatefulSet ' ~ a.metadata.name ~ ' changes immutable ' ~ f) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    storage_objects: >-
+      {{ (tgt_docs + signoz_pf_docs.tgt_hooks)
+         | selectattr('kind', 'in', ['PersistentVolumeClaim', 'PersistentVolume', 'StorageClass']) | list }}
+    chi_fields:
+      volume claim templates: [templates, volumeClaimTemplates]
+      default data volume template: [defaults, templates, dataVolumeClaimTemplate]
+      cluster layout (pod and PVC names): [configuration, clusters]
+      coordination store (ZooKeeper nodes): [configuration, zookeeper]
+    chi_diffs: >-
+      {%- set out = [] -%}
+      {%- for label, path in chi_fields.items() -%}
+      {%- set ns = namespace(a=chi_now.spec | default({}), b=chi_tgt.spec | default({})) -%}
+      {%- for p in path -%}
+      {%- set ns.a = ns.a[p] | default(none) if ns.a is mapping else none -%}
+      {%- set ns.b = ns.b[p] | default(none) if ns.b is mapping else none -%}
+      {%- endfor -%}
+      {%- if ns.a != ns.b -%}{%- set _ = out.append('ClickHouseInstallation changes its ' ~ label) -%}{%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+  ansible.builtin.set_fact:
+    signoz_pf_render:
+      target_chart: "{{ signoz_chart_version }}"
+      clickhouse_installation: "{{ chi_tgt.metadata.name | default('none') }}"
+      upgrade_hooks: >-
+        {{ signoz_pf_docs.tgt_hooks | map(attribute='kind')
+           | zip(signoz_pf_docs.tgt_hooks | map(attribute='metadata.name')) | map('join', '/') | list }}
+    signoz_pf_failures: >-
+      {{ signoz_pf_failures + sts_diffs + chi_diffs
+         + (['target renders storage objects: ' ~ (storage_objects | map(attribute='metadata.name') | join(', '))] if storage_objects | length > 0 else [])
+         + (['ClickHouseInstallation would be renamed or removed']
+            if chi_now.metadata.name | default('') != chi_tgt.metadata.name | default('') else [])
+         + (['target installs ClickHouse Keeper']
+            if tgt_docs | selectattr('kind', 'equalto', 'ClickHouseKeeperInstallation') | list | length > 0 else [])
+         + (['target has a pre-delete hook (helm uninstall would delete ClickHouse)']
+            if signoz_pf_docs.tgt_hooks | map(attribute='metadata.annotations') | map('dict2items') | flatten
+               | selectattr('key', 'equalto', 'helm.sh/hook') | map(attribute='value')
+               | select('search', 'pre-delete') | list | length > 0 else []) }}
+
+# ---- Report and verdict ----------------------------------------------------
+
+- name: Preflight | Report
+  ansible.builtin.debug:
+    msg:
+      release: "{{ signoz_pf_release_info }}"
+      target_chart: "{{ signoz_chart_version }}"
+      pods: "{{ signoz_pf_pods }}"
+      pvcs: "{{ signoz_pf_pvcs }}"
+      disk: "{{ signoz_pf_disk }}"
+      json_log_body: "{{ signoz_pf_json }}"
+      databases: "{{ signoz_pf_data.databases }}"
+      largest_tables: "{{ signoz_pf_data.tables }}"
+      parts_per_partition_top: "{{ signoz_pf_data.parts_per_partition }}"
+      merges: "{{ signoz_pf_data.merges }}"
+      mutations: "{{ signoz_pf_data.mutations }}"
+      replicas_not_clean: >-
+        {{ signoz_pf_data.replicas | default([], true) | selectattr('queue_size', 'gt', 0) | list
+           + (signoz_pf_data.replicas | default([], true) | selectattr('is_readonly', 'equalto', 1) | list) }}
+      zookeeper: "{{ signoz_pf_zk_modes }}"
+      collector: "{{ signoz_pf_collector }}"
+      clickhouse_resources: "{{ signoz_pf_data.clickhouse_resources }}"
+      usage_now: "{{ signoz_pf_usage_by_pod }}"
+      freshness_seconds: "{{ signoz_pf_freshness }}"
+      backup: "{{ signoz_pf_backup }}"
+      render: "{{ signoz_pf_render }}"
+      unknown: "{{ signoz_pf_unknown }}"
+      failures: "{{ signoz_pf_failures }}"
+
+- name: Preflight | Verdict
+  ansible.builtin.assert:
+    that:
+      - signoz_pf_failures | length == 0
+      - signoz_pf_unknown | length == 0
+    fail_msg: >-
+      NO-GO. {{ (signoz_pf_failures + signoz_pf_unknown) | length }} problem(s):
+      {{ (signoz_pf_failures + signoz_pf_unknown) | join('; ') }}
+    success_msg: "GO for chart {{ signoz_chart_version }}: every preflight check passed."

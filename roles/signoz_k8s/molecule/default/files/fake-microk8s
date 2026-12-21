@@ -1,8 +1,15 @@
 #!/bin/bash
-# Test stand-in for "microk8s kubectl" used by the Checkmk check.
+# Test stand-in for "microk8s kubectl" used by the Checkmk check, and for
+# "microk8s helm3 list" used by the chart version guard.
 # "exec ... -- clickhouse-client ARGS" runs the fake client; the collector
 # pod list and logs come from /var/lib/fake-clickhouse/collector
 # (none | ok | errors).
+# "helm3 list ..." prints /var/lib/fake-clickhouse/helm-list (a helm list
+# JSON array; "[]" when absent), for the chart version guard.
+if [[ "$1" == helm3 ]]; then
+  cat /var/lib/fake-clickhouse/helm-list 2>/dev/null || echo "[]"
+  exit 0
+fi
 shift
 args=("$@")
 collector="$(cat /var/lib/fake-clickhouse/collector 2>/dev/null || echo ok)"

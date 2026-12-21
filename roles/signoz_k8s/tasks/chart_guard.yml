@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT-0
+---
+# Chart 1.0.0 replaced the ClickHouse operator, moved ZooKeeper to its own
+# subchart and runs forward-only schema migrations. A run that would cross
+# that line in either direction stops unless the operator confirmed it for
+# this run; going back is a manual procedure, never a role run
+# (UPGRADE-0.156.md).
+- name: SigNoz | Read the deployed chart version
+  ansible.builtin.command:
+    argv:
+      - "{{ signoz_microk8s_bin }}"
+      - helm3
+      - list
+      - --namespace
+      - "{{ signoz_namespace }}"
+      - --filter
+      - "^{{ signoz_release_name }}$"
+      - --output
+      - json
+  register: signoz_helm_release_list
+  changed_when: false
+  check_mode: false
+
+- name: SigNoz | Refuse an unconfirmed chart 0.x/1.x change
+  ansible.builtin.assert:
+    that:
+      - >-
+        signoz_deployed_chart_version | length == 0
+        or signoz_chart_version | length == 0
+        or (signoz_deployed_chart_version is version('1.0.0', '>=')) == (signoz_chart_version is version('1.0.0', '>='))
+        or (signoz_chart_major_change_confirmed | bool
+            and signoz_chart_version is version(signoz_deployed_chart_version, '>'))
+    fail_msg: >-
+      Deployed chart {{ signoz_deployed_chart_version }}, requested
+      {{ signoz_chart_version }}. Upgrading across 1.0.0 needs the preflight
+      (playbooks/signoz_preflight.yml) to pass and
+      -e signoz_chart_major_change_confirmed=true. Going back below 1.0.0 is
+      never done by this role; follow the rollback in UPGRADE-0.156.md.
+  vars:
+    signoz_deployed_chart_version: >-
+      {{ (signoz_helm_release_list.stdout | from_json | first | default({})).chart | default('')
+         | regex_replace('^signoz-', '') }}

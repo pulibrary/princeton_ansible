@@ -276,10 +276,87 @@
           - "'<ttl>event_date + INTERVAL 14 DAY</ttl>' in confd"
           - "'service' not in values.otelCollector.config"
 
+    - name: Render Helm values for chart 1.x
+      ansible.builtin.include_role:
+        name: signoz_k8s
+        tasks_from: values
+      vars:
+        signoz_chart_version: "1.1.2"
+        signoz_image_tag: "v0.156.0@sha256:{{ '4' * 64 }}"
+        signoz_otel_collector_image_tag: v0.166.0
+        signoz_extra_env:
+          signoz_flagger_config_boolean_enable__legacy__channel__endpoints: true
+
+    - name: Read Helm values rendered for chart 1.x
+      ansible.builtin.slurp:
+        src: /etc/signoz/values.yaml
+      register: values_v1_raw
+
+    - name: Assert the chart 1.x layout keeps ZooKeeper, storage and retention
+      vars:
+        values: "{{ values_v1_raw.content | b64decode | from_yaml }}"
+        configd: "{{ values['altinity-clickhouse-operator'].configs.configdFiles }}"
+      ansible.builtin.assert:
+        that:
+          # The chart refuses the 0.x keys.
+          - "'zookeeper' not in values.clickhouse"
+          - "'clickhouseOperator' not in values.clickhouse"
+          - "'securityContext' not in values.clickhouse"
+          - values.clickhouse.podSecurityContext.fsGroupChangePolicy == 'OnRootMismatch'
+          - values.clickhouse.annotations['helm.sh/resource-policy'] == 'keep'
+          - not values.hooks.uninstall.enabled
+          # Existing ZooKeeper, not a new empty Keeper.
+          - not values.keeper.enabled
+          - values.zookeeper.enabled
+          - values.zookeeper.replicaCount == 3
+          - values.zookeeper.podAntiAffinityPreset == 'hard'
+          - values.zookeeper.preAllocSize == 65536
+          - "'image' not in values.zookeeper"
+          # Same engine text as chart 0.151.0 generated.
+          - configd | length == 15
+          - >-
+            'TTL event_date + interval 7 day</engine>' in configd['01-clickhouse-03-query_log.xml']
+          - "'<part_log replace=\"1\">' in configd['01-clickhouse-04-part_log.xml']"
+          - "'<ttl>event_date + INTERVAL 7 DAY</ttl>' in configd['signoz-system-log-retention.xml']"
+          - values.global.storageClass == 'k8s-fs-nfs'
+          - values.signoz.image.tag is match('v0\.156\.0@sha256:[0-9a-f]{64}$')
+          - values.otelCollector.image.tag == 'v0.166.0'
+          - "'image' not in values.clickhouse"
+          - values.signoz.env.signoz_flagger_config_boolean_enable__legacy__channel__endpoints
+          - values.signoz.env.SIGNOZ_TOKENIZER_PROVIDER == 'jwt'
+          - values.otelCollector.config.service.pipelines.logs.processors[0] == 'memory_limiter'
+          - values.otelCollector.ports.otlp.nodePort == 32317
+
     - name: Restore default Helm values
       ansible.builtin.include_role:
         name: signoz_k8s
         tasks_from: values
+
+    - name: Check default Helm values are the chart 0.x layout again
+      ansible.builtin.command: grep -c "^altinity-clickhouse-operator:" /etc/signoz/values.yaml
+      register: v0_layout_check
+      changed_when: false
+      failed_when: v0_layout_check.stdout != "0"
+
+    # ---- Chart 0.x/1.x guard -----------------------------------------------
+
+    - name: Run the chart guard against each deployed/requested pair
+      ansible.builtin.include_tasks: tasks/chart_guard_case.yml
+      loop:
+        - {deployed: "[]", target: "1.1.2", confirmed: false, refused: false}
+        - {deployed: '[{"name": "signoz", "chart": "signoz-0.148.1"}]', target: "0.151.0", confirmed: false, refused: false}
+        - {deployed: '[{"name": "signoz", "chart": "signoz-1.0.0"}]', target: "1.1.2", confirmed: false, refused: false}
+        - {deployed: '[{"name": "signoz", "chart": "signoz-0.151.0"}]', target: "1.1.2", confirmed: false, refused: true}
+        - {deployed: '[{"name": "signoz", "chart": "signoz-0.151.0"}]', target: "1.1.2", confirmed: true, refused: false}
+        - {deployed: '[{"name": "signoz", "chart": "signoz-1.1.2"}]', target: "0.151.0", confirmed: true, refused: true}
+      loop_control:
+        loop_var: guard_case
+        label: "{{ guard_case.deployed }} -> {{ guard_case.target }} confirmed={{ guard_case.confirmed }}"
+
+    - name: Remove the seeded Helm release list
+      ansible.builtin.file:
+        path: /var/lib/fake-clickhouse/helm-list
+        state: absent
 
     # ---- ClickHouse replica metadata restore -----------------------------
 

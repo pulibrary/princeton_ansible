@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Test stand-in for the SigNoz rules and channels API (v0.151 routes).
+"""Test stand-in for the SigNoz rules and channels API.
+
+Channels come from /api/v2/notification_channels (v0.151 and later); the
+legacy /api/v1/channels answers 404 as v0.156 does by default. Rules
+reference a channel by displayName, which differs from its name here.
 
 Rules are listed as summaries from /api/v3/rules and read in full from
 /api/v2/rules/{id}; GET /api/v2/rules answers 405 as on the real server.
@@ -17,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 API_KEY = "molecule-test-key"
 STATE = "/var/lib/fake-signoz/rules.json"
 REQUEST_LOG = "/var/lib/fake-signoz/requests.log"
-CHANNELS = [{"id": "1", "name": "ops-email", "type": "email"}]
+CHANNELS = [{"id": "0190f5a2-0000-7000-8000-000000000001", "name": "ops-email-1", "displayName": "ops-email", "kind": "email"}]
 SUMMARY_FIELDS = ("id", "state", "alert", "description", "alertType", "ruleType", "disabled", "labels")
 
 
@@ -94,8 +98,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorised():
             return
         url = urlsplit(self.path)
-        if url.path == "/api/v1/channels":
-            return self.reply(200, CHANNELS)
+        if url.path == "/api/v2/notification_channels":
+            limit = min(int(parse_qs(url.query).get("limit", ["20"])[0]), 200)
+            return self.reply(200, {"channels": CHANNELS[:limit], "total": len(CHANNELS)})
         if url.path == "/api/v2/rules":
             return self.reply(405)
         if url.path == "/api/v3/rules":
