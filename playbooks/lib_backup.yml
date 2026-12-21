@@ -64,6 +64,23 @@
           \( -name '*.rdb.gz' -mtime +{{ redis_backup_days_to_keep }}
           -o -name '*.part' -mtime +1 \) -delete
 
+    # Encrypted Proxmox config backups pushed nightly by each node
+    # (roles/proxmox_config_backup), pruned once a month. The copies in Google
+    # Cloud Storage are kept by the bucket's own lifecycle rules.
+    - name: Prune old Proxmox config backups once a month
+      tags: [proxmox_backup_prune]
+      ansible.builtin.cron:
+        name: "prune Proxmox config backups"
+        user: root
+        day: "1"
+        hour: "5"
+        minute: "45"
+        job: >-
+          find /backup/proxmox -type f
+          \( \( -name '*.tar.gz.age' -o -name '*.MANIFEST.txt' \)
+          -mtime +{{ proxmox_backup_days_to_keep }}
+          -o -name '*.part' -mtime +1 \) -delete
+
     - name: Ensure password authentication is enabled in sshd_config
       ansible.builtin.lineinfile:
         path: /etc/ssh/sshd_config
