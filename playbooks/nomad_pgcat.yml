@@ -24,6 +24,7 @@
     - ../group_vars/dpul/vault.yml
     - ../group_vars/dpulc/vault.yml
     - ../group_vars/dss/vault.yml
+    - ../group_vars/figgy/vault.yml
     - ../group_vars/grafana/vault.yml
     - ../group_vars/imagecat/vault.yml
     - ../group_vars/lib_jobs/vault.yml
@@ -46,6 +47,36 @@
           - runtime_env | default('staging') == 'staging'
         fail_msg: "PgCat is only set up for staging; there is no production config yet."
         quiet: true
+
+    # A pool pointed at a standby accepts logins but fails every write. Ask
+    # each upstream named in pgcat_primary_upstreams directly. Read-only, so
+    # it also runs in --check; there it only reports, because a cutover dry
+    # run (playbooks/figgy_db_staging_cutover.yml --check) gets here before
+    # the new primary has been promoted.
+    - name: Nomad PgCat | read the role of each upstream that must be primary
+      ansible.builtin.command:
+        argv: [psql, -XAtqc, "SELECT pg_is_in_recovery()"]
+      delegate_to: "{{ pgcat_upstreams[item].host }}"
+      become: true
+      become_user: postgres
+      loop: "{{ pgcat_primary_upstreams | default([]) }}"
+      register: pgcat_upstream_recovery
+      changed_when: false
+      check_mode: false
+
+    - name: Nomad PgCat | every such upstream is a primary
+      ansible.builtin.assert:
+        that:
+          - item.stdout == 'f'
+        fail_msg: >-
+          Upstream {{ item.item }} ({{ pgcat_upstreams[item.item].host }}) is
+          in recovery, so its pools would be read-only. Promote it first, or fix
+          its host (nomad/pgcat/FIGGY_STAGING_PROXMOX.md).
+        quiet: true
+      loop: "{{ pgcat_upstream_recovery.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      ignore_errors: "{{ ansible_check_mode }}"
 
   roles:
     - role: roles/pgcat

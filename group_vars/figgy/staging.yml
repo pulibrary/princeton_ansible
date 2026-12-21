@@ -32,6 +32,10 @@ figgy_rabbit_server: 'amqp://{{figgy_rabbit_user}}:{{figgy_rabbit_password}}@{{f
 figgy_solr_name: figgy-staging
 passenger_server_name: "figgy-staging.princeton.edu"
 passenger_app_env: "staging"
+# The real primary, used only to manage roles, databases and pg_hba
+# (roles/psql_client delegates to it). Figgy connects through PgCat
+# (FIGGY_DB_HOST below). Moves to figgy-db-staging3 at cutover and back to
+# figgy-db-staging1 at the rename: nomad/pgcat/FIGGY_STAGING_PROXMOX.md.
 postgres_host: 'figgy-db-staging1.princeton.edu'
 postgres_admin_user: '{{vault_postgres_staging_admin_user}}'
 rails_app_env: "staging"
@@ -58,7 +62,9 @@ rails_app_vars:
   - name: FIGGY_DB_RO_PASSWORD
     value: '{{figgy_db_ro_password}}'
   - name: FIGGY_DB_HOST
-    value: '{{postgres_host}}'
+    # PgCat (nomad/pgcat, pool figgy_staging); postgres_host stays the real
+    # server. Which figgy host is primary is decided by PgCat alone.
+    value: 'lib-postgres-staging.princeton.edu'
   - name: FIGGY_RABBIT_SERVER
     value: '{{figgy_rabbit_server}}'
   - name: FIGGY_REDIS_SENTINEL

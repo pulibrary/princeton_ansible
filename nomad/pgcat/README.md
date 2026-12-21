@@ -11,11 +11,13 @@ client ──TCP 5432──▶ lib-postgres-staging.princeton.edu
                         └─ Consul SRV _pgcat-staging._tcp.service.consul (resolver valid=5s)
                             └─ Nomad job pgcat-staging, 2 allocs on distinct hosts, static ports 6432/9930
                                 ├─ lib-postgres-staging1.princeton.edu:5432 (PostgreSQL 15 primary, SCRAM)
-                                └─ postgres18-staging1.lib.princeton.edu:5432 (PostgreSQL 18 primary, SCRAM)
+                                ├─ postgres18-staging1.lib.princeton.edu:5432 (PostgreSQL 18 primary, SCRAM)
+                                └─ pgcat_figgy_staging_primary:5432 (figgy staging PostgreSQL 15 primary;
+                                   see FIGGY_STAGING_PROXMOX.md)
 ```
 
 The database name a client connects with picks the pool, and each pool
-points at one upstream, so one PgCat serves both servers.
+points at one upstream, so one PgCat serves every server above.
 
 | Piece | Where |
 | --- | --- |

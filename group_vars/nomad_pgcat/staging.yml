@@ -20,6 +20,21 @@ pgcat_admin_password: "{{ vault_pgcat_staging_admin_password }}"
 # upstream has its own budget; a pool reaches one upstream, chosen by its
 # `upstream` key. Moving an app from 15 to 18 changes only its pool's
 # upstream: the pool name (the database name clients use) stays the same.
+#
+# figgy_staging lives on its own cluster (figgy_staging_cluster), not on
+# lib-postgres-staging1, so it gets its own upstream. This ONE value decides
+# which figgy host is the primary; Figgy staging itself always connects to
+# lib-postgres-staging.princeton.edu (group_vars/figgy/staging.yml), so moving
+# the primary never changes app config. Change it only through the runbook
+# (nomad/pgcat/FIGGY_STAGING_PROXMOX.md): playbooks/figgy_db_staging_cutover.yml
+# and playbooks/figgy_db_staging_rollback.yml refuse to run unless it already
+# names the host they make primary, and playbooks/nomad_pgcat.yml refuses to
+# deploy it while that host is in recovery (pgcat_primary_upstreams below).
+#   before cutover / after rollback: figgy-db-staging1.princeton.edu (VMware)
+#   after cutover, before rename:    figgy-db-staging3.princeton.edu (Proxmox)
+#   after rename:                    figgy-db-staging1.princeton.edu (Proxmox)
+pgcat_figgy_staging_primary: "figgy-db-staging1.princeton.edu"
+
 pgcat_upstreams:
   primary:
     host: "lib-postgres-staging1.princeton.edu"
@@ -27,6 +42,13 @@ pgcat_upstreams:
     max_server_connections: 360
   postgres18:
     host: "postgres18-staging1.lib.princeton.edu"
+    port: 5432
+    max_server_connections: 360
+  # max_connections on the figgy hosts is the role default, 400 (check with
+  # SHOW max_connections on figgy-db-staging1). While pooling is tested, the
+  # app still holds its direct connections too, so leave room for both.
+  figgy:
+    host: "{{ pgcat_figgy_staging_primary }}"
     port: 5432
     max_server_connections: 360
 
@@ -49,10 +71,11 @@ pgcat_pools:
         password: "{{ vault_pgcat_staging_smoke_password }}"
         pool_size: 2
   # Application pools: every staging app on lib-postgres-staging1 connects
-  # through PgCat (figgy and orcid have their own servers). The pool name is
-  # the real database name, so each app only changes its host to
-  # lib-postgres-staging.princeton.edu; postgres_host / db_host in the app's
-  # group_vars stay the real server for database and pg_hba management.
+  # through PgCat (orcid has its own server; figgy, on its own cluster, is
+  # the last pool). The pool name is the real database name, so each app
+  # only changes its host to lib-postgres-staging.princeton.edu;
+  # postgres_host / db_host in the app's group_vars stay the real server for
+  # database and pg_hba management.
   # Credentials come from each app's own vault (playbooks/nomad_pgcat.yml).
   #
   # Session mode pins one server connection per client connection, so
@@ -245,6 +268,26 @@ pgcat_pools:
       - username: "cdh_shxco"
         password: "{{ vault_pgcat_staging_cdh_shxco_password }}"
         pool_size: 4
+  # Figgy staging (group_vars/figgy/staging.yml, credentials from
+  # group_vars/figgy/vault.yml). Session mode, like every other pool: Figgy is
+  # Rails, which uses prepared statements, advisory locks for migrations and
+  # session-level SET; none of those survive transaction mode without app
+  # changes (see the runbook). Both users already exist on the server.
+  # Sizes are provisional (i8257): set them from
+  #   select usename, count(*) from pg_stat_activity
+  #    where datname = 'figgy_staging' group by 1;
+  # on figgy-db-staging1 at a busy time, as ceil(observed / 2) + 2 (two PgCat
+  # allocations). Budget against the figgy upstream: (40 + 4) x 2 = 88 <= 360.
+  - name: "{{ figgy_staging_pgcat_db_name }}"  # group_vars/figgy
+    database: "{{ figgy_staging_pgcat_db_name }}"
+    upstream: "figgy"
+    users:
+      - username: "{{ vault_figgy_staging_db_user }}"
+        password: "{{ vault_figgy_staging_db_password }}"
+        pool_size: 40
+      - username: "{{ vault_figgy_staging_db_ro_user }}"
+        password: "{{ vault_figgy_staging_db_ro_password }}"
+        pool_size: 4
 
 # Create the login-only pgcat_smoke role on the primary. No database, no
 # grants: it can connect to "postgres" (PUBLIC CONNECT) and run SELECT 1.
@@ -255,6 +298,16 @@ pgcat_database_connections:
     db_admin_user: "postgres"
     db_user: "pgcat_smoke"
     db_password: "{{ vault_pgcat_staging_smoke_password }}"
+# Same value as figgy_db_name in group_vars/figgy/staging.yml (that file is
+# not loaded here). The pool name is the database name Figgy connects with.
+figgy_staging_pgcat_db_name: "figgy_staging"
+
+# Upstreams that must be a primary (not in recovery) before
+# playbooks/nomad_pgcat.yml deploys. Guards the figgy cutover: deploying a
+# figgy upstream that is still a standby would make Figgy read-only.
+pgcat_primary_upstreams:
+  - figgy
+
 # Needed by roles/nomad_app's pg_hba task and reload handler.
 postgres_version: "15"
 db_host: "lib-postgres-staging1.princeton.edu"
