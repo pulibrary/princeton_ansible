@@ -1,6 +1,9 @@
 # SigNoz upgrade to v0.156.0 (chart 0.151.0 → 1.0.0 → 1.1.2)
 
-Staging first, production only after the go/no-go in Phase I. Nothing in this
+Staging first, production only after the go/no-go in Phase I. Staging is
+being rebuilt; it is installed on chart 0.151.0 like production, so the
+whole upgrade path is rehearsed on it, and moves to 1.1.2 only through
+Phases E and F. Nothing in this
 repository upgrades production on its own: production stays pinned to chart
 0.151.0 in `group_vars/signoz/production.yml`, and the role refuses to cross
 chart 1.0.0 without `-e signoz_chart_major_change_confirmed=true`
@@ -10,7 +13,7 @@ chart 1.0.0 without `-e signoz_chart_major_change_confirmed=true`
 k8s-prod4 is now 2.0 TiB with 52% used (996 GiB free), so disk is no longer
 obviously short. Two things still block it:
 
-- the JSON log body growth is unknown until staging measures it (Phase C);
+- the JSON log body growth is unknown until staging measures it (Phase F);
 - no ClickHouse or SigNoz SQLite backup exists, and nothing in this
   repository makes one (Phase B).
 
@@ -31,8 +34,8 @@ appVersion v0.156.0), each chart's `values.yaml`, the charts'
 <https://signoz.io/docs/operate/migration/upgrade-0-152/> and
 <https://signoz.io/docs/operate/migration/upgrade-0-156/>.
 
-- **Collector.** v0.166.0 is the version chart 1.1.2 ships, and staging pins
-  it by digest. It is SigNoz's collector build, not upstream
+- **Collector.** v0.166.0 is the version chart 1.1.2 ships, and the 1.1.2
+  step pins it by digest. It is SigNoz's collector build, not upstream
   `otelcol-contrib`. The host collectors from `roles/otel_collector`
   (otelcol-contrib, which send to NodePorts 32317/32318) are a separate
   deployment. This upgrade does not touch them; upgrading them is its own
@@ -266,7 +269,9 @@ and `signoz_preflight_sqlite_backup_sha256` set.
 ### Phase C: capacity baseline
 
 ```bash
-ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=staging
+ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=staging -e signoz_chart_version=1.0.0 \
+  -e signoz_image_tag=v0.152.0@sha256:27ed50b3a022f72646675082c65b3011a00df28568488faada71a664651e5387 \
+  -e signoz_otel_collector_image_tag=v0.144.19@sha256:0d1fbafa9ee8aecc9fead3d577362d04a771158f3622d0e3fcde792017f5faae
 ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=production -e signoz_chart_version=1.1.2 \
   -e signoz_image_tag=v0.156.0@sha256:4bcaf7af38b3c33b315bc88917988f90b2601f8e49ef1ff8e541f5f1ffc73fb9 \
   -e signoz_otel_collector_image_tag=v0.166.0@sha256:304876ba20a1da1f018bc63a0404fc51a4281159585fd1d557ed7de2affffac2 \
@@ -274,7 +279,8 @@ ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=production -e sig
   -e signoz_zookeeper_image_tag=3.7.1@sha256:fcc4a3288154ccaa3bdb5ae6dc10180c084d29a8a6a26b62ac8e30a8940dc2e6
 ```
 
-Both are read-only. Keep the `Report` output, and add the 7-day peak CPU and
+Both are read-only. Staging is checked against its next step (1.0.0);
+its own pin stays at 0.151.0 until the rehearsal is done. Keep the `Report` output, and add the 7-day peak CPU and
 memory from SigNoz's infrastructure metrics. Production is expected to be
 NO-GO here (no ratio yet, no backup).
 
@@ -326,7 +332,9 @@ signoz-collector-watchdog inhibit --duration 3h --reason "SigNoz chart 1.0.0"   
 ansible-playbook playbooks/signoz.yml -e runtime_env=staging --check --diff \
   -e signoz_chart_version=1.0.0 -e signoz_chart_major_change_confirmed=true \
   -e signoz_image_tag=v0.152.0@sha256:27ed50b3a022f72646675082c65b3011a00df28568488faada71a664651e5387 \
-  -e signoz_otel_collector_image_tag=v0.144.19@sha256:0d1fbafa9ee8aecc9fead3d577362d04a771158f3622d0e3fcde792017f5faae
+  -e signoz_otel_collector_image_tag=v0.144.19@sha256:0d1fbafa9ee8aecc9fead3d577362d04a771158f3622d0e3fcde792017f5faae \
+  -e signoz_clickhouse_image_tag=25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a \
+  -e signoz_zookeeper_image_tag=3.7.1@sha256:fcc4a3288154ccaa3bdb5ae6dc10180c084d29a8a6a26b62ac8e30a8940dc2e6
 # 3. The run itself: same command without --check --diff.
 ```
 
@@ -340,15 +348,32 @@ v0.152.0.
 ### Phase F: v0.156.0 and collector v0.166.0 (staging, chart 1.1.2)
 
 ```bash
-ansible-playbook playbooks/signoz.yml -e runtime_env=staging --check --diff
-ansible-playbook playbooks/signoz.yml -e runtime_env=staging
+ansible-playbook playbooks/signoz.yml -e runtime_env=staging --check --diff -e signoz_chart_version=1.1.2 \
+  -e signoz_image_tag=v0.156.0@sha256:4bcaf7af38b3c33b315bc88917988f90b2601f8e49ef1ff8e541f5f1ffc73fb9 \
+  -e signoz_otel_collector_image_tag=v0.166.0@sha256:304876ba20a1da1f018bc63a0404fc51a4281159585fd1d557ed7de2affffac2 \
+  -e signoz_clickhouse_image_tag=25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a \
+  -e signoz_zookeeper_image_tag=3.7.1@sha256:fcc4a3288154ccaa3bdb5ae6dc10180c084d29a8a6a26b62ac8e30a8940dc2e6
+# The run itself: same command without --check --diff.
 ```
 
-These use the staging pins: chart 1.1.2, digests in `group_vars/signoz/staging.yml`.
-No confirmation flag is needed: 1.0.0 → 1.1.2 stays within 1.x.
+No confirmation flag is needed: 1.0.0 → 1.1.2 stays within 1.x. Once
+staging is on 1.x, a run with the repository pin (0.151.0) is refused by the
+chart guard, so pass these pins on every staging run until the rehearsal is
+over. Then commit `signoz_chart_version: "1.1.2"` and the four image pins to
+`group_vars/signoz/staging.yml`.
 
 Then run dual ingestion for **at least one full UTC day** and rerun the
-staging preflight. It prints `json_log_body.ratio_measured_here`. That number
+staging preflight with the same 1.1.2 pins (so it renders the deployed chart):
+
+```bash
+ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=staging -e signoz_chart_version=1.1.2 \
+  -e signoz_image_tag=v0.156.0@sha256:4bcaf7af38b3c33b315bc88917988f90b2601f8e49ef1ff8e541f5f1ffc73fb9 \
+  -e signoz_otel_collector_image_tag=v0.166.0@sha256:304876ba20a1da1f018bc63a0404fc51a4281159585fd1d557ed7de2affffac2 \
+  -e signoz_clickhouse_image_tag=25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a \
+  -e signoz_zookeeper_image_tag=3.7.1@sha256:fcc4a3288154ccaa3bdb5ae6dc10180c084d29a8a6a26b62ac8e30a8940dc2e6
+```
+
+It prints `json_log_body.ratio_measured_here`. That number
 goes to production as `signoz_preflight_json_body_ratio`.
 
 ### Phase G: migration-job monitoring
@@ -488,7 +513,7 @@ GO only if every one of these holds:
 
 Run the same two steps as staging, with the production pins changed in a
 reviewed commit: first `signoz_chart_version: "1.0.0"` plus its two image
-pins, then `"1.1.2"` plus the four pins from staging.
+pins, then `"1.1.2"` plus the four pins from Phase F.
 
 - Inhibit the watchdog first: `signoz-collector-watchdog inhibit --duration 3h --reason "SigNoz 0.156.0"`.
 - Run `--check --diff`, then the real run with
