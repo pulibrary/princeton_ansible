@@ -1,0 +1,37 @@
+#!/bin/bash
+# {{ ansible_managed }}
+#
+# Take a fresh RDB snapshot of this Redis, gzip it, and copy it to
+# {{ redis_backup_user }}@{{ redis_backup_host }}:{{ redis_backup_remote_dir }}/.
+# Run by {{ redis_backup_service_name }}; run it by hand with
+#   sudo systemctl start {{ redis_backup_service_name }}
+set -euo pipefail
+
+name="{{ inventory_hostname }}-$(date -u +%Y%m%dT%H%M%SZ).rdb.gz"
+remote="{{ redis_backup_user }}@{{ redis_backup_host }}"
+dir="{{ redis_backup_remote_dir }}"
+ssh_opts=(
+  -i "{{ redis_backup_ssh_key_path }}"
+  -o BatchMode=yes
+  -o IdentitiesOnly=yes
+  -o StrictHostKeyChecking=accept-new
+  -o UserKnownHostsFile="{{ redis_backup_known_hosts_path }}"
+  -o ConnectTimeout=30
+)
+
+work=$(mktemp -d "{{ redis_backup_work_dir }}/run.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+# --rdb asks the server for a snapshot over the replication protocol, so it is
+# consistent and doesn't rewrite the server's own dump.rdb.
+redis-cli -h 127.0.0.1 -p {{ redis__server_port }} --rdb "$work/dump.rdb" >/dev/null
+gzip -{{ redis_backup_compression_level }} "$work/dump.rdb"
+gzip -t "$work/dump.rdb.gz"
+
+# Upload under a temporary name and rename once complete, so the backup server
+# (and its copy to Google Cloud Storage) never sees a partial file.
+ssh "${ssh_opts[@]}" "$remote" "mkdir -p '$dir'"
+scp -q "${ssh_opts[@]}" "$work/dump.rdb.gz" "$remote:$dir/$name.part"
+ssh "${ssh_opts[@]}" "$remote" "mv '$dir/$name.part' '$dir/$name'"
+
+echo "copied $(stat -c %s "$work/dump.rdb.gz") bytes to $remote:$dir/$name"

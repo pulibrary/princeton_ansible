@@ -1,0 +1,57 @@
+---
+# Read-only. Runs first on every node, in --check too. Nothing here writes.
+#
+# /etc/cron.d/proxmox-ha-affinity appeared on all five pve-staging nodes during testing
+# we may need it something like it for production so leave it on for now
+#
+
+- name: Guard | Look for the HA affinity cron file
+  ansible.builtin.stat:
+    path: "{{ proxmox_config_backup_forbidden_cron_file }}"
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  register: proxmox_config_backup_forbidden_cron
+  check_mode: false
+
+- name: Guard | Search cron and systemd timers for HA manager or affinity jobs
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -u
+      pattern={{ proxmox_config_backup_guard_pattern | quote }}
+      t="timeout -k {{ proxmox_config_backup_kill_after }} {{ proxmox_config_backup_timeout }}"
+      grep -rIEn -- "$pattern" /etc/cron.d /etc/crontab /var/spool/cron 2>/dev/null
+      # Each timer and the unit it activates (the last two columns).
+      $t systemctl list-timers --all --no-legend --plain 2>/dev/null |
+        awk '{ print $(NF-1); print $NF }' | sort -u |
+        while read -r unit; do
+          [ -n "$unit" ] || continue
+          $t systemctl cat -- "$unit" 2>/dev/null |
+            grep -IEn -- "$pattern" | sed "s|^|systemd:$unit:|"
+        done
+      exit 0
+  register: proxmox_config_backup_guard_matches
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Guard | Warn about cron or timer entries that mention ha-manager or affinity
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ inventory_hostname }} has cron or systemd timer entries
+      matching '{{ proxmox_config_backup_guard_pattern }}'. Check them before
+      the change window: {{ proxmox_config_backup_guard_matches.stdout_lines }}
+  when: proxmox_config_backup_guard_matches.stdout_lines | length > 0
+
+- name: Guard | Stop if the HA affinity cron file is back
+  ansible.builtin.fail:
+    msg: >-
+      {{ proxmox_config_backup_forbidden_cron_file }} exists on
+      {{ inventory_hostname }}. This file appeared during the 2026-12-14 HA
+      fence loop and must not be on any cluster node. The run has stopped
+      without touching this or any other node. Do not delete the file yet:
+      record its contents, owner, mtime and ctime as evidence, then find what
+      wrote it (roles/proxmox_ha_affinity, enabled for staging in
+      group_vars/proxmox/staging.yml, writes exactly this file).
+  when: proxmox_config_backup_forbidden_cron.stat.exists

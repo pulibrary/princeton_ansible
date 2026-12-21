@@ -1,0 +1,36 @@
+#!/bin/bash
+# {{ ansible_managed }}
+#
+# Copy {{ backup_gcs_sync_source }} into gs://{{ backup_gcs_bucket_name }}/{{ backup_gcs_sync_prefix }}/
+# through the gcsfuse mount at {{ backup_gcs_mountpoint }}.
+# Run by {{ backup_gcs_sync_service_name }}; run it by hand with
+#   sudo systemctl start {{ backup_gcs_sync_service_name }}
+set -euo pipefail
+
+src="{{ backup_gcs_sync_source }}"
+mount="{{ backup_gcs_mountpoint }}"
+dest="$mount/{{ backup_gcs_sync_prefix }}"
+
+# Refuse to run against a missing or dead mount: writing into the bare
+# mountpoint directory would fill the local disk instead of the bucket.
+if ! mountpoint -q "$mount"; then
+  echo "$mount is not mounted; is {{ backup_gcs_service_name }} running?" >&2
+  exit 1
+fi
+stat --dereference "$mount" >/dev/null
+
+if [ ! -d "$src" ]; then
+  echo "$src does not exist; nothing to copy" >&2
+  exit 1
+fi
+
+mkdir -p "$dest"
+# -rt: content and modification times only (gcsfuse has no owners or modes).
+# --inplace --whole-file: write each changed file once, no temp file + rename,
+# which is costly on object storage. No --delete: removing a file here never
+# removes its copy in the bucket; the bucket's lifecycle rules handle retention.
+rsync -rt --inplace --whole-file --no-perms --no-owner --no-group \
+{% for pattern in backup_gcs_sync_excludes %}
+  --exclude='{{ pattern }}' \
+{% endfor %}
+  --stats "$src" "$dest/"
