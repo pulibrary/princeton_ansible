@@ -1,0 +1,22 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Proxmox config backup copied to {{ proxmox_config_backup_host }}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{ proxmox_config_backup_script_path }}
+TimeoutStartSec={{ proxmox_config_backup_service_timeout }}
+Nice=10
+IOSchedulingClass=idle
+# Read-only on the node: the whole file system (including /etc and the
+# /etc/pve FUSE mount) is read-only to this service. It can write only its
+# private /var/tmp (removed when it stops) and /var/lib/pve-config-backup
+# (the known_hosts file for {{ proxmox_config_backup_host }}).
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+StateDirectory=pve-config-backup
+StateDirectoryMode=0700
+NoNewPrivileges=yes

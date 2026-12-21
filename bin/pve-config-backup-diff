@@ -1,0 +1,183 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Compare the two latest Proxmox config backups of a node, leaving out
+# secrets, so changes can be reviewed before and after a change window.
+# Optional: the backups themselves need nothing from an operator.
+#
+# By default the snapshots are read straight from lib-bkpsvr over SSH
+# (ssh pulsys@lib-bkpsvr 'sudo -n ...'), only the two needed per node, into a
+# private temporary directory that is removed on exit. Nothing is kept on this
+# machine. Decryption happens here because only the age identity (LastPass)
+# can read the backups; lib-bkpsvr and the nodes cannot.
+#
+#   bin/pve-config-backup-diff -i ~/.config/age/pve-config-backup.key
+#   bin/pve-config-backup-diff -i KEY --host lib-pvehpdc-stg03.princeton.edu
+#   bin/pve-config-backup-diff -i KEY --host HOST --from 20261220T013512Z --to 20261221T014203Z
+#   bin/pve-config-backup-diff -i KEY -d DIR   # a local copy laid out like /backup/proxmox
+#
+# Before diffing, secret files are deleted (config.db, /etc/pve/priv, *.key
+# under /etc/pve, the corosync authkey, chrony.keys, SSH private host keys,
+# root's private SSH keys), and values of password/passwd/secret settings are
+# masked. Symlinks are compared by target. Exit status: 0 no differences,
+# 1 differences, 2 error.
+
+require 'fileutils'
+require 'find'
+require 'optparse'
+require 'shellwords'
+require 'tmpdir'
+
+SECRET_GLOBS = [
+  'cluster/config.db',
+  'files/etc/pve/priv',
+  'files/etc/pve/**/*.key',
+  'files/etc/chrony/chrony.keys',
+  'files/etc/corosync/authkey',
+  'files/etc/ssh/ssh_host_*_key',
+  'files/root/.ssh/id_*'
+].freeze
+KEEP_PUBLIC = /\.pub\z/
+SECRET_SETTING = /\A(\s*[^#\n]*?(?:password|passwd|secret)[^=:\n]*\s*[=:]\s*).+$/i
+MANIFEST_NOISE = /\A(snapshot|encrypted|plaintext):|\A  sha256 /
+BACKUP_NAME = %r{\A([A-Za-z0-9.-]+)/\1-(\d{8}T\d{6}Z)\.tar\.gz\.age\z}
+
+options = { server: 'pulsys@lib-bkpsvr.princeton.edu', remote_dir: '/backup/proxmox' }
+OptionParser.new do |o|
+  o.banner = 'Usage: pve-config-backup-diff -i AGE_IDENTITY [--host HOST] [--from SNAP --to SNAP] [--server USER@HOST | -d DIR]'
+  o.on('-i', '--identity FILE', 'age identity (private key) file') { |v| options[:identity] = File.expand_path(v) }
+  o.on('--host HOST', 'only this node') { |v| options[:host] = v }
+  o.on('--from SNAP', 'older snapshot (default: second latest)') { |v| options[:from] = v }
+  o.on('--to SNAP', 'newer snapshot (default: latest)') { |v| options[:to] = v }
+  o.on('--server USER@HOST', "backup server (default: #{options[:server]})") { |v| options[:server] = v }
+  o.on('--remote-dir DIR', "directory on the server (default: #{options[:remote_dir]})") { |v| options[:remote_dir] = v }
+  o.on('-d', '--dir DIR', 'read a local copy instead of the server') { |v| options[:dir] = File.expand_path(v) }
+end.parse!
+
+abort 'pve-config-backup-diff: -i AGE_IDENTITY is required' unless options[:identity]
+abort "pve-config-backup-diff: #{options[:identity]} not found" unless File.file?(options[:identity])
+abort "pve-config-backup-diff: #{options[:dir]} not found" if options[:dir] && !Dir.exist?(options[:dir])
+abort 'pve-config-backup-diff: age is not installed' unless system('age', '--version', out: File::NULL)
+
+# Run a command on the backup server as root (the node directories are 0700
+# bkpproxmox). sudo -n fails instead of prompting.
+def remote_command(options, *cmd)
+  ['ssh', '-o', 'BatchMode=yes', options[:server], "sudo -n #{Shellwords.join(cmd)}"]
+end
+
+def remote(options, *cmd, out: $stdout)
+  system(*remote_command(options, *cmd), out: out)
+end
+
+# { host => [stamps, oldest first] } from "<host>/<host>-<stamp>.tar.gz.age" names
+def list_snapshots(options)
+  names = if options[:dir]
+            Dir.chdir(options[:dir]) { Dir.glob('*/*.tar.gz.age') }
+          else
+            listed = IO.popen(remote_command(options, 'find', options[:remote_dir], '-mindepth', '2', '-maxdepth', '2',
+                                             '-name', '*.tar.gz.age'), &:read).split("\n")
+            raise "could not list #{options[:server]}:#{options[:remote_dir]}" unless $?.success?
+
+            prefix = "#{options[:remote_dir].chomp('/')}/"
+            listed.map { |l| l.delete_prefix(prefix) }
+          end
+  names.map { |n| n.match(BACKUP_NAME)&.captures }.compact
+       .group_by(&:first).transform_values { |v| v.map(&:last).sort }
+end
+
+# Copy one backup file (<host>/<host>-<snap><ext>) to dest; false if missing.
+def fetch(options, host, snap, ext, dest)
+  rel = File.join(host, "#{host}-#{snap}#{ext}")
+  if options[:dir]
+    src = File.join(options[:dir], rel)
+    return false unless File.file?(src)
+
+    FileUtils.cp(src, dest)
+    true
+  else
+    File.open(dest, File::WRONLY | File::CREAT | File::TRUNC, 0o600) do |f|
+      remote(options, 'cat', File.join(options[:remote_dir], rel), out: f)
+    end
+  end
+end
+
+def unpack(options, snap, host, into)
+  enc = File.join(into, "#{snap}.tar.gz.age")
+  plain = File.join(into, "#{snap}.tar.gz")
+  dest = File.join(into, snap)
+  FileUtils.mkdir_p(dest, mode: 0o700)
+  fetch(options, host, snap, '.tar.gz.age', enc) or raise "could not fetch #{host} #{snap}"
+  system('age', '--decrypt', '-i', options[:identity], '-o', plain, enc) or raise "could not decrypt #{host} #{snap}"
+  system('tar', '-xzf', plain, '-C', dest) or raise "could not unpack #{host} #{snap}"
+  File.delete(plain, enc)
+  scrub(File.join(dest, host))
+  manifest = File.join(into, "#{snap}.MANIFEST.txt")
+  if fetch(options, host, snap, '.MANIFEST.txt', manifest)
+    File.write(File.join(dest, host, 'MANIFEST.txt'),
+               File.readlines(manifest).reject { |l| l.match?(MANIFEST_NOISE) }.join)
+  end
+  FileUtils.rm_f(manifest)
+  dest
+end
+
+def scrub(root)
+  SECRET_GLOBS.each do |glob|
+    Dir.glob(File.join(root, glob), File::FNM_DOTMATCH).each do |path|
+      next if path.match?(KEEP_PUBLIC)
+
+      FileUtils.rm_rf(path)
+    end
+  end
+  Find.find(root) do |path|
+    if File.symlink?(path)
+      target = File.readlink(path)
+      File.delete(path)
+      File.write(path, "symlink -> #{target}\n")
+    elsif File.file?(path)
+      text = File.binread(path)
+      next if text.include?("\0")
+
+      masked = text.lines.map { |l| l.sub(SECRET_SETTING) { "#{Regexp.last_match(1)}<masked>" } }.join
+      File.binwrite(path, masked) unless masked == text
+    end
+  end
+end
+
+status = 0
+begin
+  all_snaps = list_snapshots(options)
+  hosts = options[:host] ? [options[:host]] : all_snaps.keys.sort
+  warn 'pve-config-backup-diff: no backups found' if hosts.empty?
+  status = 2 if hosts.empty?
+
+  Dir.mktmpdir('pve-config-backup-diff.') do |tmp|
+    File.chmod(0o700, tmp)
+    hosts.each do |host|
+      snaps = all_snaps.fetch(host, [])
+      older = options[:from] || snaps[-2]
+      newer = options[:to] || snaps[-1]
+      unless older && newer && snaps.include?(older) && snaps.include?(newer)
+        warn "#{host}: need two snapshots, found #{snaps.length} (#{snaps.join(', ')})"
+        status = 2
+        next
+      end
+
+      puts "=== #{host}: #{older} -> #{newer}"
+      work = File.join(tmp, host)
+      FileUtils.mkdir_p(work, mode: 0o700)
+      unpack(options, older, host, work)
+      unpack(options, newer, host, work)
+      Dir.chdir(work) do
+        system('diff', '-ruN', File.join(older, host), File.join(newer, host))
+        rc = $?.exitstatus
+        puts '(no differences)' if rc.zero?
+        status = [status, rc].max
+      end
+      FileUtils.rm_rf(work)
+    end
+  end
+rescue RuntimeError => e
+  warn "pve-config-backup-diff: #{e.message}"
+  status = 2
+end
+exit status

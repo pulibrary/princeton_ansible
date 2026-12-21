@@ -1,0 +1,149 @@
+---
+# Nightly configuration backup of a Proxmox VE node, the same way as the Redis
+# backups (roles/redis/tasks/backup.yml): a systemd timer on the node runs a
+# script that collects the configuration read-only, encrypts it with age and
+# copies it over SSH to lib-bkpsvr, which copies /backup to Google Cloud
+# Storage (roles/backup_gcs). See README.md.
+#
+# What the role installs on a node: the script, the age binaries, the
+# recipients file and a small Python helper under
+# proxmox_config_backup_lib_dir, the push key in /root/.ssh, and the service
+# and timer in /etc/systemd/system. Nothing else. It never writes to
+# /etc/cron.d, /etc/pve or the HA configuration, and the service itself runs
+# with ProtectSystem=strict, so the backup can't write anywhere but its own
+# private /var/tmp and state directory.
+
+# Where the backups go (playbooks/lib_backup.yml creates the user and
+# /backup/proxmox).
+proxmox_config_backup_host: "lib-bkpsvr.princeton.edu"
+proxmox_config_backup_user: "bkpproxmox"
+proxmox_config_backup_remote_dir: "/backup/proxmox/{{ inventory_hostname }}"
+
+# The private half of the key in the bkpproxmox user's authorized_keys on the
+# backup server. Set it from vault (vault_proxmox_config_backup_ssh_private_key).
+proxmox_config_backup_ssh_private_key: ""
+proxmox_config_backup_ssh_key_path: "/root/.ssh/pve_config_backup_ed25519"
+
+# age public keys (age1..., age1pq1... or ssh-ed25519 ...). Required.
+proxmox_config_backup_age_recipients: []
+
+# age from the upstream release: post-quantum recipients (age1pq1...) need
+# age 1.3 or newer, which Debian doesn't ship. Downloaded once on the
+# controller, checked against this sha256 (GitHub's published asset digest),
+# and copied to the nodes.
+proxmox_config_backup_age_version: "v1.4.0"
+proxmox_config_backup_age_sha256: "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
+proxmox_config_backup_age_url: >-
+  https://github.com/FiloSottile/age/releases/download/{{
+  proxmox_config_backup_age_version }}/age-{{ proxmox_config_backup_age_version
+  }}-linux-amd64.tar.gz
+proxmox_config_backup_age_cache: >-
+  {{ lookup('ansible.builtin.env', 'HOME') }}/.cache/pve-config-backup
+
+# Files on the node.
+proxmox_config_backup_lib_dir: "/usr/local/lib/pve-config-backup"
+proxmox_config_backup_script_path: "{{ proxmox_config_backup_lib_dir }}/pve-config-backup.sh"
+proxmox_config_backup_service_name: "pve-config-backup.service"
+proxmox_config_backup_timer_name: "pve-config-backup.timer"
+
+# Schedule. The random delay spreads the nodes out. No catch-up after a
+# reboot (Persistent=false): a node coming back from a fence shouldn't start
+# reading /etc/pve while the cluster is still settling.
+proxmox_config_backup_on_calendar: "*-*-* 01:30:00"
+proxmox_config_backup_randomized_delay: "1800"
+proxmox_config_backup_service_timeout: "1h"
+
+# Every read of /etc/pve and every pve/corosync/LVM/multipath/iSCSI command
+# runs under `timeout -k <kill_after> <timeout>`. /etc/pve is a FUSE mount
+# that has hung in D state during quorum loss; a timeout is recorded in the
+# manifest and the backup carries on.
+proxmox_config_backup_timeout: 30
+proxmox_config_backup_kill_after: 5
+
+# Nodes whose config.db is not from the quorate side of the cluster. Their
+# copy is flagged stale in the manifest. A node is also flagged stale when
+# corosync is not active or corosync-quorumtool does not report "Quorate: Yes".
+proxmox_config_backup_stale_hosts: []
+
+# Per-node files and directories, relative to /. Globs are expanded on the node;
+# paths that don't exist are skipped. Symlinks are stored as symlinks, never
+# followed (so /root/.ssh/authorized_keys -> /etc/pve/priv/... is not a read
+# of /etc/pve).
+proxmox_config_backup_paths:
+  - etc/network/interfaces
+  - etc/network/interfaces.d
+  - etc/hosts
+  - etc/hostname
+  - etc/resolv.conf
+  - etc/systemd/network
+  - etc/udev/rules.d
+  - etc/corosync/corosync.conf
+  - etc/corosync/authkey
+  - etc/iscsi/iscsid.conf
+  - etc/iscsi/nodes
+  - etc/iscsi/ifaces
+  - etc/multipath.conf
+  - etc/multipath
+  - etc/lvm/lvm.conf
+  - etc/lvm/backup
+  - etc/lvm/archive
+  - etc/fstab
+  - etc/apt/sources.list.d
+  - etc/sysctl.d
+  - etc/modprobe.d
+  - etc/kernel/cmdline
+  - etc/default/grub
+  - etc/default/pve-ha-manager
+  - etc/chrony
+  - etc/vzdump.conf
+  # Copied as evidence only. Never restored (see README.md).
+  - etc/cron.d
+  - etc/crontab
+  - etc/systemd/system
+  - etc/ssh/ssh_host_*
+  - root/.ssh
+
+# Read-only state captures, each written to state/<name>.txt. The LVM
+# reports use --readonly, so they read the on-disk metadata without taking
+# locks.
+proxmox_config_backup_commands:
+  - name: pveversion
+    cmd: "pveversion -v"
+  - name: ip-addr
+    cmd: "ip -d addr"
+  - name: ip-link
+    cmd: "ip -d link"
+  - name: pvs
+    cmd: "pvs --readonly"
+  - name: vgs
+    cmd: "vgs --readonly"
+  - name: lvs
+    cmd: "lvs -a --readonly"
+  - name: multipath
+    cmd: "multipath -ll"
+  - name: iscsi-sessions
+    cmd: "iscsiadm -m session -P 3"
+  - name: corosync-cfgtool
+    cmd: "corosync-cfgtool -s"
+  - name: corosync-quorumtool
+    cmd: "corosync-quorumtool -s"
+  - name: ha-manager-status
+    cmd: "ha-manager status"
+  - name: qm-list
+    cmd: "qm list"
+  - name: pct-list
+    cmd: "pct list"
+  - name: systemd-timers
+    cmd: "systemctl list-timers --all"
+  - name: uptime-since
+    cmd: "uptime -s"
+
+# Guard (tasks/guard.yml at deploy time, and the script every night).
+proxmox_config_backup_forbidden_cron_file: /etc/cron.d/proxmox-ha-affinity
+proxmox_config_backup_guard_pattern: "ha-manager|affinity"
+
+# The manifest is plaintext. Leave out the sha256 of short secrets
+# (passwords, tokens, NTP keys), which could be brute forced from their hash.
+# Bash ERE, matched against the path inside the tarball.
+proxmox_config_backup_manifest_hide_hash: >-
+  ^\./files/etc/pve/priv/|^\./files/etc/chrony/chrony\.keys$|\.pw$

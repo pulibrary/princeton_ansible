@@ -1,0 +1,201 @@
+#!/bin/bash
+# {{ ansible_managed }}
+#
+# Read-only configuration backup of {{ inventory_hostname }}, encrypted with age
+# and copied to {{ proxmox_config_backup_user }}@{{ proxmox_config_backup_host }}:{{ proxmox_config_backup_remote_dir }}/.
+# Run by {{ proxmox_config_backup_service_name }} (ProtectSystem=strict,
+# PrivateTmp); run it by hand with
+#   sudo systemctl start {{ proxmox_config_backup_service_name }}
+#   journalctl -u {{ proxmox_config_backup_service_name }} -n 50
+#
+# Every read of /etc/pve and every pve/corosync/LVM/multipath/iSCSI command runs
+# under timeout. A failure is recorded in the manifest and the backup carries
+# on. Exit status: 0 backed up (check the manifest for failures), 1 could not
+# encrypt or upload, 2 backed up but {{ proxmox_config_backup_forbidden_cron_file }} exists.
+set -uo pipefail
+umask 077
+export LC_ALL=C PATH="{{ proxmox_config_backup_lib_dir }}/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+host={{ inventory_hostname | quote }}
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+name="$host-$stamp"
+remote={{ (proxmox_config_backup_user ~ '@' ~ proxmox_config_backup_host) | quote }}
+dir={{ proxmox_config_backup_remote_dir | quote }}
+t=(timeout -k {{ proxmox_config_backup_kill_after }} {{ proxmox_config_backup_timeout }})
+ssh_opts=(
+  -i {{ proxmox_config_backup_ssh_key_path | quote }}
+  -o BatchMode=yes
+  -o IdentitiesOnly=yes
+  -o StrictHostKeyChecking=accept-new
+  -o UserKnownHostsFile="${STATE_DIRECTORY:-/var/lib/pve-config-backup}/known_hosts"
+  -o ConnectTimeout=30
+)
+
+log() { logger -t pve-config-backup -p "user.$1" -- "$2"; echo "$2"; }
+describe() {
+  case "$1" in
+    124) echo "timed out after {{ proxmox_config_backup_timeout }}s" ;;
+    137) echo "killed {{ proxmox_config_backup_kill_after }}s after timing out" ;;
+    *) echo "exit $1" ;;
+  esac
+}
+
+# Plaintext (it holds /etc/pve/priv, the corosync authkey and SSH host keys)
+# only ever exists here, in the service's private /var/tmp.
+stage=$(mktemp -d /var/tmp/pve-config-backup.XXXXXX) || exit 1
+trap 'rm -rf "$stage"' EXIT
+root="$stage/$host"
+mkdir -p "$root/cluster" "$root/files" "$root/state"
+failures="$stage/failures"
+: > "$failures"
+fail() { printf -- '- %s\n' "$1" >> "$failures"; }
+
+# Guard: the HA affinity cron job must never come back on staging
+alert=""
+if [ -e {{ proxmox_config_backup_forbidden_cron_file | quote }} ] || [ -L {{ proxmox_config_backup_forbidden_cron_file | quote }} ]; then
+  alert="{{ proxmox_config_backup_forbidden_cron_file }} EXISTS on $host. It appeared during the 2026-12-14 HA fence loop and must not be on any cluster node. A copy is in files/ of this backup as evidence. Do not delete it before recording it."
+  log err "$alert"
+fi
+pattern={{ proxmox_config_backup_guard_pattern | quote }}
+guard=$(
+  grep -rIEn -- "$pattern" /etc/cron.d /etc/crontab /var/spool/cron 2>/dev/null
+  "${t[@]}" systemctl list-timers --all --no-legend --plain 2>/dev/null |
+    awk '{ print $(NF-1); print $NF }' | sort -u |
+    while read -r unit; do
+      [ -n "$unit" ] || continue
+      "${t[@]}" systemctl cat -- "$unit" 2>/dev/null |
+        grep -IEn -- "$pattern" | sed "s|^|systemd:$unit:|"
+    done
+)
+[ -z "$guard" ] || log warning "cron or timer entries match '$pattern': $(echo "$guard" | tr '\n' ' ')"
+
+# State captures
+capture() {
+  local out="$root/state/$1.txt"; shift
+  "${t[@]}" "$@" > "$out" 2>&1
+  local rc=$?
+  [ "$rc" -eq 0 ] || fail "state/$(basename "$out") ($*): $(describe "$rc")"
+}
+{% for c in proxmox_config_backup_commands %}
+capture {{ c.name | quote }} {{ c.cmd }}
+{% endfor %}
+
+corosync=$("${t[@]}" systemctl is-active corosync 2>/dev/null)
+corosync=${corosync:-unknown}
+quorate=$(awk '/^Quorate:/ { print tolower($2) }' "$root/state/corosync-quorumtool.txt")
+case "$quorate" in yes|no) ;; *) quorate=unknown ;; esac
+
+#  Cluster database: consistent snapshot through sqlite3's backup API
+dbcheck=$("${t[@]}" python3 {{ (proxmox_config_backup_lib_dir ~ '/config_db_snapshot.py') | quote }} \
+  /var/lib/pve-cluster/config.db "$root/cluster/config.db" 2>&1)
+rc=$?
+[ "$rc" -eq 0 ] || fail "cluster/config.db (sqlite3 online backup): $(describe "$rc"): $dbcheck"
+
+#  /etc/pve (follows into nodes/, priv/, ha/, ...; symlinks kept)
+"${t[@]}" tar -C / -cf - etc/pve 2> "$stage/etc-pve.err" | tar -C "$root/files" -xf - 2>> "$stage/etc-pve.err"
+rc=$?
+[ "$rc" -eq 0 ] || fail "files/etc/pve (tar): $(describe "$rc"): $(head -c 300 "$stage/etc-pve.err" | tr '\n' ' ')"
+
+# Per-node files (missing ones skipped)
+found=()
+shopt -s nullglob
+cd / || exit 1
+for p in {{ proxmox_config_backup_paths | join(' ') }}; do
+  if [ -e "$p" ] || [ -L "$p" ]; then found+=("$p"); fi
+done
+shopt -u nullglob
+if [ -n "${found[*]-}" ]; then
+  "${t[@]}" tar -C / -cf - -- "${found[@]}" 2> "$stage/files.err" | tar -C "$root/files" -xf - 2>> "$stage/files.err"
+  rc=$?
+  [ "$rc" -eq 0 ] || fail "files/ per-node paths (tar): $(describe "$rc"): $(head -c 300 "$stage/files.err" | tr '\n' ' ')"
+fi
+cd "$stage" || exit 1
+
+# Stale flag
+stale=()
+{% if inventory_hostname in proxmox_config_backup_stale_hosts %}
+stale+=("listed in proxmox_config_backup_stale_hosts (not part of the quorate side)")
+{% endif %}
+[ "$corosync" = active ] || stale+=("corosync is $corosync")
+[ "$quorate" = yes ] || stale+=("corosync-quorumtool did not report Quorate: Yes")
+
+# Checksums, pack, encrypt
+sums=$(cd "$root" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum)
+links=$(cd "$root" && find . -type l -printf '%p -> %l\n' | sort)
+tar -C "$stage" -czf "$stage/$name.tar.gz" "$host" || { log err "could not pack $name"; exit 1; }
+rm -rf "$root"
+plain_sha=$(sha256sum "$stage/$name.tar.gz" | cut -d' ' -f1)
+if ! age --encrypt -R {{ (proxmox_config_backup_lib_dir ~ '/recipients') | quote }} \
+    -o "$stage/$name.tar.gz.age" "$stage/$name.tar.gz"; then
+  log err "could not encrypt $name"
+  exit 1
+fi
+rm -f "$stage/$name.tar.gz"
+age_sha=$(sha256sum "$stage/$name.tar.gz.age" | cut -d' ' -f1)
+
+# Manifest (plaintext: names and checksums, never contents)
+hide={{ proxmox_config_backup_manifest_hide_hash | quote }}
+{
+  echo "# Proxmox configuration backup"
+  echo "# Written by {{ proxmox_config_backup_script_path }}"
+  echo
+  [ -z "$alert" ] || { echo "ALERT: $alert"; echo; }
+  echo "host:            $host"
+  echo "snapshot:        $stamp"
+  echo "quorate:         $quorate"
+  echo "corosync:        $corosync"
+  if [ -n "${stale[*]-}" ]; then
+    echo "config.db stale: yes"
+    printf '  - %s\n' "${stale[@]}"
+  else
+    echo "config.db stale: no"
+  fi
+  echo "config.db check: ${dbcheck:-none}"
+  echo
+  echo "encrypted:       $name.tar.gz.age"
+  echo "  sha256         $age_sha"
+  echo "plaintext:       $name.tar.gz (inside the .age file)"
+  echo "  sha256         $plain_sha"
+  echo "age recipients:"
+  sed 's/^/  - /' {{ (proxmox_config_backup_lib_dir ~ '/recipients') | quote }}
+  echo
+  echo "## Failures ($(grep -c . "$failures"))"
+  if [ -s "$failures" ]; then cat "$failures"; else echo none; fi
+  echo
+  echo "## Guard: cron/timer entries matching '$pattern'"
+  if [ -n "$guard" ]; then echo "$guard" | sed 's/^/- /'; else echo none; fi
+  echo
+  echo "## Per-node paths found"
+  if [ -n "${found[*]-}" ]; then printf '/%s\n' "${found[@]}"; fi
+  echo
+  echo "## Symlinks (stored as links, not followed)"
+  echo "${links:-none}"
+  echo
+  echo "## Files (sha256, path inside the tarball under $host/)"
+  echo '## "secret" = hash left out (password, token or key short enough to brute force)'
+  echo "$sums" | while IFS= read -r line; do
+    path=${line:66}
+    if [[ $path =~ $hide ]]; then
+      printf '%-64s  %s\n' secret "$path"
+    else
+      echo "$line"
+    fi
+  done
+} > "$stage/$name.MANIFEST.txt"
+
+# Upload: temporary names, renamed once complete, so lib-bkpsvr (and its
+# copy to Google Cloud Storage) never sees a partial file. The node's directory
+# is forced to 0700 every run, whatever bkpproxmox's umask is
+if ! ssh "${ssh_opts[@]}" "$remote" "mkdir -p '$dir' && chmod 0700 '$dir'" ||
+   ! scp -q "${ssh_opts[@]}" "$stage/$name.tar.gz.age" "$remote:$dir/$name.tar.gz.age.part" ||
+   ! scp -q "${ssh_opts[@]}" "$stage/$name.MANIFEST.txt" "$remote:$dir/$name.MANIFEST.txt.part" ||
+   ! ssh "${ssh_opts[@]}" "$remote" \
+       "mv '$dir/$name.tar.gz.age.part' '$dir/$name.tar.gz.age' && mv '$dir/$name.MANIFEST.txt.part' '$dir/$name.MANIFEST.txt'"; then
+  log err "could not copy $name to $remote:$dir"
+  exit 1
+fi
+
+nfail=$(grep -c . "$failures")
+log info "copied $name ($(stat -c %s "$stage/$name.tar.gz.age") bytes, $nfail failures, quorate $quorate) to $remote:$dir"
+[ -z "$alert" ] || exit 2
+exit 0
