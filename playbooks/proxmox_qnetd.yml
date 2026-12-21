@@ -39,12 +39,16 @@
         state: present
         update_cache: true
         cache_valid_time: 3600
+      register: proxmox_qnetd_package
 
+    # In --check the package is only reported as installed, so its unit does
+    # not exist yet: skip starting it (and waiting for it) on a new witness.
     - name: Start and enable corosync-qnetd
       ansible.builtin.systemd:
         name: corosync-qnetd
         state: started
         enabled: true
+      when: not (ansible_check_mode and proxmox_qnetd_package is changed)
 
   roles:
     - role: ssh_ca_trust
@@ -55,3 +59,4 @@
       ansible.builtin.wait_for:
         port: "{{ proxmox_qnetd_port }}"
         timeout: 30
+      when: not (ansible_check_mode and proxmox_qnetd_package is changed)
