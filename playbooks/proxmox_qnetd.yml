@@ -1,0 +1,62 @@
+---
+# Corosync QNet witness for a Proxmox cluster.
+#
+# By default this configures the staging witness; pass '-e runtime_env=sandbox'
+# for another environment. The witness is a plain VM, not a Proxmox node, so it
+# has its own inventory group (proxmox_qnetd_<runtime_env>) rather than being
+# in proxmox_servers.
+#
+#   ansible-playbook playbooks/proxmox_qnetd.yml
+#
+# This installs corosync-qnetd, lets root log in with a key only from the
+# cluster nodes listed in group_vars/proxmox_qnetd/<runtime_env>.yml (needed
+# by `pvecm qdevice setup`), and opens TCP 5403 to those nodes. Then, from any
+# one cluster node:
+#
+#   sudo pvecm qdevice setup <witness address>
+#   sudo pvecm status      # Flags: Quorate Qdevice
+- name: Configure the Proxmox QNet witness
+  hosts: proxmox_qnetd_{{ runtime_env | default('staging') }}
+  remote_user: pulsys
+  become: true
+  vars_files:
+    - ../group_vars/proxmox_qnetd/common.yml
+    - ../group_vars/proxmox_qnetd/{{ runtime_env | default('staging') }}.yml
+    - ../group_vars/all/vars.yml
+
+  pre_tasks:
+    - name: Refuse to run without any node addresses
+      ansible.builtin.assert:
+        that:
+          - proxmox_qnetd_peer_addresses | length > 0
+        fail_msg: >-
+          proxmox_qnetd_peer_addresses is empty; root logins and port
+          {{ proxmox_qnetd_port }} would be open to nobody.
+
+    - name: Install corosync-qnetd
+      ansible.builtin.apt:
+        name: corosync-qnetd
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      register: proxmox_qnetd_package
+
+    # In --check the package is only reported as installed, so its unit does
+    # not exist yet: skip starting it (and waiting for it) on a new witness.
+    - name: Start and enable corosync-qnetd
+      ansible.builtin.systemd:
+        name: corosync-qnetd
+        state: started
+        enabled: true
+      when: not (ansible_check_mode and proxmox_qnetd_package is changed)
+
+  roles:
+    - role: ssh_ca_trust
+    - role: firewall
+
+  post_tasks:
+    - name: Wait for corosync-qnetd to listen
+      ansible.builtin.wait_for:
+        port: "{{ proxmox_qnetd_port }}"
+        timeout: 30
+      when: not (ansible_check_mode and proxmox_qnetd_package is changed)

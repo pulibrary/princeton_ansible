@@ -1,0 +1,34 @@
+---
+# Corosync QNet witness (corosync-qnetd) for the Proxmox clusters.
+# playbooks/proxmox_qnetd.yml loads this file, then
+# group_vars/proxmox_qnetd/<runtime_env>.yml, which sets
+# proxmox_qnetd_peer_addresses for that cluster.
+#
+# The Proxmox nodes reach the witness two ways:
+#   - TCP 5403, corosync-qdevice on every node talking to corosync-qnetd.
+#   - SSH as root, used by `pvecm qdevice setup` (and remove) to copy keys and
+#     sign the cluster certificate.
+# Both are allowed only from proxmox_qnetd_peer_addresses.
+
+proxmox_qnetd_port: 5403
+
+# --- ssh_ca_trust: root key logins from the Proxmox nodes only ---
+
+# The base image ships "AllowUsers pulsys". Listing pulsys here keeps Ansible
+# working, and the role appends root@<node> for each peer.
+ssh_ca_allowed_users:
+  - pulsys
+ssh_ca_permit_root_login: "no"
+ssh_ca_root_login_addresses: "{{ proxmox_qnetd_peer_addresses }}"
+
+# --- firewall: corosync-qnetd from the Proxmox nodes only ---
+
+firewall_allow_http: false
+# One rule per peer address: TCP 5403 from that address.
+firewall_additional_rules: >-
+  {{ proxmox_qnetd_peer_addresses
+     | map('community.general.dict_kv', 'source')
+     | map('combine', {'port': proxmox_qnetd_port,
+                       'protocol': 'tcp',
+                       'comment': 'corosync-qnetd from Proxmox nodes'})
+     | list }}
