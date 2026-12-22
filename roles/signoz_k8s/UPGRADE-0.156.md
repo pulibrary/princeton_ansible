@@ -203,6 +203,27 @@ API=https://signoz-staging.lib.princeton.edu      # or https://signoz.lib.prince
 api() { curl -fsS -H "SigNoz-Api-Key: $KEY" "$API$1" "${@:2}"; }
 ```
 
+### Soak times
+
+How long each environment stays at a step before the next one. The minimum
+is a gate; "recommended" is what to plan the calendar around.
+
+| Where | Step | Minimum before moving on | Recommended |
+| --- | --- | --- | --- |
+| Staging | 0.151.0, before Phase E | Restored backup loaded and the staging preflight ends in `GO` | No fixed wait |
+| Staging | 1.0.0, between Phase E and F | Phase G done, Phase H checks 1–5 pass, collector failure counters flat for 2 hours | Overnight |
+| Staging | 1.1.2, after Phase F | One **complete UTC day** (00:00–24:00 UTC) of dual ingestion | Two to three complete UTC days |
+| Production | 1.0.0, between the two Phase J steps | Phase G done and Phase H checks 1–5 pass | A few hours; same window is fine |
+| Production | 1.1.2, Phase K | — | 7 days of daily checks |
+
+The staging ratio only counts days on which every log row has the new body
+columns, so the upgrade day itself never counts. Upgrading on a Monday
+afternoon (US Eastern) makes Tuesday UTC the first complete day, and the
+preflight can be run from Wednesday morning: 36–48 hours after Phase F, not
+24. With two or three complete days, compare the per-day ratios: if they
+agree, use the highest; if they differ widely, keep staging soaking and find
+out why before giving production a number.
+
 ### Phase A: repository and live-state inventory
 
 ```bash
@@ -342,8 +363,9 @@ Helm runs the pre-upgrade hooks in order: CRD install (operator 0.27.4) and
 deletion of the 0.21.2 operator Deployment. Then it applies the release and
 the migrator Job. Go to Phase G while it runs.
 
-Done when: Phase G passes and Phase H's ingestion checks (1–5) pass on
-v0.152.0.
+Done when: Phase G passes, Phase H's ingestion checks (1–5) pass on
+v0.152.0, and the collector failure counters stay flat for 2 hours
+(overnight recommended; see "Soak times").
 
 ### Phase F: v0.156.0 and collector v0.166.0 (staging, chart 1.1.2)
 
@@ -362,7 +384,9 @@ chart guard, so pass these pins on every staging run until the rehearsal is
 over. Then commit `signoz_chart_version: "1.1.2"` and the four image pins to
 `group_vars/signoz/staging.yml`.
 
-Then run dual ingestion for **at least one full UTC day** and rerun the
+Then run dual ingestion for **at least one complete UTC day**, two to
+three recommended (see "Soak times": in practice 36–48 hours after Phase F
+at the earliest), and rerun the
 staging preflight with the same 1.1.2 pins (so it renders the deployed chart):
 
 ```bash
@@ -374,7 +398,8 @@ ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=staging -e signoz
 ```
 
 It prints `json_log_body.ratio_measured_here`. That number
-goes to production as `signoz_preflight_json_body_ratio`.
+goes to production as `signoz_preflight_json_body_ratio`; with several
+complete days, use the highest daily ratio.
 
 ### Phase G: migration-job monitoring
 
@@ -636,5 +661,11 @@ migrations, operator CRDs, or data already written.
 - **Backup size and time.** About 1.1 TiB for production. Not yet measured.
 - **Staging traffic.** The preflight needs fresh logs, traces and metrics.
   Staging can be quiet, so start a generator before running it there.
+- **Staging logs may not look like production's.** The ratio is measured on
+  whatever staging ingests. If staging gets only its own applications' logs,
+  the share of JSON bodies can differ from production's in either direction.
+  The per-day ratios show the spread, not whether staging is representative.
+  Sending staging a sample of production logs changes production collectors
+  and is a separate decision.
 - **Staging data size** is not in this repository. The staging preflight
   reports it.
