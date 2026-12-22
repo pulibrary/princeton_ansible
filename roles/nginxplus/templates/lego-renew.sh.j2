@@ -2,6 +2,8 @@
 # {{ ansible_managed }}
 # One `lego run` per site: lego stores a certificate under its first domain,
 # so passing every site's domains to a single run only ever renews the first.
+# --no-random-sleep: lego v5 otherwise sleeps up to ~8m per site; the timer's
+# RandomizedDelaySec spreads scheduled runs once instead.
 set -uo pipefail
 
 failed=""
@@ -16,6 +18,7 @@ if ! {{ lego_install_path }} run \
     --domains {{ d }} \
 {% endfor %}
     --renew-days {{ renew_days }} \
+    --no-random-sleep \
     --deploy-hook {{ deploy_hook_path }}; then
   failed="${failed} {{ s.domain }}"
 fi
