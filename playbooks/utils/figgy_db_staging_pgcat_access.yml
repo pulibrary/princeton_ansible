@@ -1,0 +1,66 @@
+---
+# Let PgCat reach ONE figgy staging PostgreSQL host.
+#
+#
+#   ansible-playbook playbooks/utils/figgy_db_staging_pgcat_access.yml \
+#     --limit figgy-db-staging1.princeton.edu \
+#     -e figgy_access_target=figgy-db-staging1.princeton.edu --check --diff
+- name: Allow the Nomad staging clients to reach a figgy staging database
+  hosts: "{{ figgy_access_target | default('figgy_access_target_not_set') }}"
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  vars:
+    figgy_access_allowed_targets:
+      - figgy-db-staging1.princeton.edu
+      - figgy-db-staging3.princeton.edu
+      - figgy-db-staging4.princeton.edu
+    # group_vars/postgresql/staging.yml, which this play does not load.
+    figgy_access_pg_version: "15"
+    figgy_access_hba: "/etc/postgresql/{{ figgy_access_pg_version }}/main/pg_hba.conf"
+    # The staging node pool also has clients that are not in that inventory
+    # group, and PgCat can be scheduled on them. nomad-redis-client-staging1
+    # (172.20.80.18) runs a PgCat allocation; without its line figgy-db-staging1
+    # logged "no pg_hba.conf entry for host 172.20.80.18" and that allocation
+    # answered "Pool down" (2026-12-22).
+    figgy_access_extra_clients:
+      - nomad-redis-client-staging1.lib.princeton.edu
+    figgy_access_clients: "{{ groups['nomad_clients_production_staging'] + figgy_access_extra_clients }}"
+
+  tasks:
+    - name: Confirm this run targets exactly one allowed host
+      ansible.builtin.assert:
+        that:
+          - ansible_limit is defined
+          - ansible_limit == figgy_access_target
+          - inventory_hostname == figgy_access_target
+          - ansible_play_hosts_all | length == 1
+          - figgy_access_target in figgy_access_allowed_targets
+          - figgy_access_clients | length > 0
+        fail_msg: >-
+          Pass --limit and -e figgy_access_target with the same host, one of
+          {{ figgy_access_allowed_targets | join(', ') }}.
+
+    - name: Allow each Nomad staging client
+      ansible.builtin.lineinfile:
+        path: "{{ figgy_access_hba }}"
+        # Same text as roles/nomad_app/tasks/database_setup.yml.
+        line: "host  all  all  {{ item }} md5"
+        backup: true
+      loop: "{{ figgy_access_clients }}"
+      register: figgy_access_hba_lines
+
+    - name: Confirm PostgreSQL parses pg_hba.conf cleanly
+      ansible.builtin.command:
+        argv: [psql, -XAtqc, "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL"]
+      become: true
+      become_user: postgres
+      register: figgy_access_hba_errors
+      changed_when: false
+      check_mode: false
+      failed_when: figgy_access_hba_errors.stdout != '0'
+
+    - name: Reload PostgreSQL so the new lines apply
+      ansible.builtin.command: pg_ctlcluster {{ figgy_access_pg_version }} main reload
+      changed_when: true
+      when: figgy_access_hba_lines is changed
