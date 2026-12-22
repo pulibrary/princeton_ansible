@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# {{ ansible_managed }}
+# One `lego run` per site: lego stores a certificate under its first domain,
+# so passing every site's domains to a single run only ever renews the first.
+set -uo pipefail
+
+failed=""
+
+{% for s in sites %}
+if ! {{ lego_install_path }} run \
+    --path {{ lego_state_dir }} \
+    --email lsupport@princeton.edu \
+    --accept-tos \
+    --dns dnsimple \
+{% for d in [s.domain] + (s.sans | default([])) %}
+    --domains {{ d }} \
+{% endfor %}
+    --renew-days {{ renew_days }} \
+    --deploy-hook {{ deploy_hook_path }}; then
+  failed="${failed} {{ s.domain }}"
+fi
+
+{% endfor %}
+if [ -n "${failed}" ]; then
+  echo "lego renewal failed for:${failed}" >&2
+  exit 1
+fi

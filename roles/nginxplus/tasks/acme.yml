@@ -49,6 +49,28 @@
   when:
     - running_on_server
 
+# lego v5 refuses to run against v4 storage until `lego migrate` has
+# moved account keys out of accounts/<server>/<account>/keys/.
+- name: Nginxplus - Find v4 lego account key directories
+  ansible.builtin.find:
+    paths: "{{ lego_state_dir }}/accounts"
+    file_type: directory
+    patterns: keys
+    recurse: true
+    depth: 3
+  register: nginxplus_lego_v4_key_dirs
+  when:
+    - running_on_server
+
+- name: Nginxplus - Migrate lego v4 storage to v5 layout
+  ansible.builtin.shell:
+    cmd: "echo y | {{ lego_install_path }} migrate --path {{ lego_state_dir }}"
+    chdir: /tmp
+  changed_when: true
+  when:
+    - running_on_server
+    - nginxplus_lego_v4_key_dirs.matched > 0
+
 - name: Nginxplus - Write DNSimple environment file
   ansible.builtin.copy:
     dest: "{{ lego_env_file }}"
@@ -72,6 +94,16 @@
   when:
     - running_on_server
 
+- name: Nginxplus - Install lego renew script
+  ansible.builtin.template:
+    src: lego-renew.sh.j2
+    dest: "{{ lego_renew_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when:
+    - running_on_server
+
 - name: Nginxplus - Install systemd service for renewals
   ansible.builtin.template:
     src: lego-renew.service.j2
@@ -89,9 +121,17 @@
     owner: root
     group: root
     mode: "0644"
-  notify:
-    - systemd daemon-reload
-    - enable and start renew timer
+  when:
+    - running_on_server
+
+# A task rather than a handler: the handler only fired when the timer file
+# changed, so a run that failed before handlers flushed left it disabled.
+- name: Nginxplus - Enable and start lego renew timer
+  ansible.builtin.systemd_service:
+    name: "{{ renew_timer }}"
+    state: started
+    enabled: true
+    daemon_reload: true
   when:
     - running_on_server
 
@@ -99,11 +139,11 @@
 # Skips if the chained pem already exists at the destination.
 - name: Nginxplus - Issue initial certificate for each site (lego run)
   ansible.builtin.command: >
-    {{ lego_install_path }} --path {{ lego_state_dir }}
+    {{ lego_install_path }} run --path {{ lego_state_dir }}
     --email lsupport@princeton.edu --dns dnsimple
     --accept-tos
-    {% for d in [site.domain] + (site.sans | default([])) %}-d {{ d }} {% endfor %}
-    run --run-hook {{ deploy_hook_path }}
+    {% for d in [site.domain] + (site.sans | default([])) %}--domains {{ d }} {% endfor %}
+    --deploy-hook {{ deploy_hook_path }}
   environment:
     DNSIMPLE_OAUTH_TOKEN: "{{ dnsimple_oauth_token }}"
     DNSIMPLE_PROPAGATION_TIMEOUT: "{{ dns_propagation_timeout }}"
