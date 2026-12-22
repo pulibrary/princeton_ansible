@@ -1,0 +1,219 @@
+---
+# Roll Figgy staging back to VMware figgy-db-staging1 (i8257).
+# Runbook: nomad/pgcat/FIGGY_STAGING_PROXMOX.md, "Rollback".
+#
+#   ansible-playbook playbooks/figgy_db_staging_rollback.yml \
+#     -e figgy_rollback_confirm=figgy-db-staging1.princeton.edu --check
+#   ansible-playbook playbooks/figgy_db_staging_rollback.yml \
+#     -e figgy_rollback_confirm=figgy-db-staging1.princeton.edu
+#
+# Run it from a checkout where the committed config names
+# figgy-db-staging1.princeton.edu again (main before the cutover commit is
+# merged, or a revert of it). It refuses otherwise.
+#
+#   1. If figgy-db-staging3 was promoted, every write made through it since
+#      the cutover is LOST by rolling back. The playbook then also needs
+#      -e figgy_rollback_discard_new_writes=true, and it stops and disables
+#      PostgreSQL on figgy-db-staging3 first, so there are never two
+#      primaries. figgy-db-staging3 and figgy-db-staging4 must then be
+#      re-seeded (runbook). If staging3 was NOT promoted, it is left running:
+#      it reconnects to staging1 and keeps streaming.
+#   2. Re-enable and start PostgreSQL on figgy-db-staging1; confirm primary.
+#   3. Redeploy PgCat from the committed config (figgy upstream = staging1).
+#
+# figgy-db-staging2 is not part of the rollback: it was already a dead
+# standby (no WAL receiver, no slot on staging1) before i8257, so staging1
+# runs alone after a rollback.
+
+- name: Figgy rollback | preflight inputs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  vars: &figgy_rollback_vars
+    figgy_old_primary: figgy-db-staging1.princeton.edu
+    figgy_new_primary: figgy-db-staging3.princeton.edu
+    figgy_pg_version: "15"
+    figgy_pg_unit: "postgresql@{{ figgy_pg_version }}-main"
+    figgy_pg_start_conf: "/etc/postgresql/{{ figgy_pg_version }}/main/start.conf"
+    figgy_pgcat_vars: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../group_vars/nomad_pgcat/staging.yml') | from_yaml }}"
+    figgy_app_vars: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../group_vars/figgy/staging.yml') | from_yaml }}"
+  tasks:
+    - name: Require the confirmation and refuse --limit
+      ansible.builtin.assert:
+        that:
+          - figgy_rollback_confirm | default('') == figgy_old_primary
+          - ansible_limit is not defined
+        fail_msg: >-
+          Pass -e figgy_rollback_confirm={{ figgy_old_primary }} and no --limit.
+
+    - name: Require the committed config to name the old primary
+      ansible.builtin.assert:
+        that:
+          - figgy_pgcat_vars.pgcat_figgy_staging_primary == figgy_old_primary
+          - figgy_app_vars.postgres_host == figgy_old_primary
+        fail_msg: >-
+          pgcat_figgy_staging_primary is {{ figgy_pgcat_vars.pgcat_figgy_staging_primary }}
+          and postgres_host is {{ figgy_app_vars.postgres_host }}. Check out main
+          from before the cutover commit (or revert it) so both are
+          {{ figgy_old_primary }}.
+
+- name: Figgy rollback | read the state of the old primary
+  hosts: figgy-db-staging1.princeton.edu
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars: *figgy_rollback_vars
+  tasks:
+    - name: Read state
+      ansible.builtin.include_tasks: utils/tasks/figgy_db_staging_state.yml
+
+# A dead Proxmox VM must not block the rollback, so staging3 may be
+# unreachable here; the fence play then demands
+# -e figgy_rollback_staging3_powered_off=true.
+- name: Figgy rollback | read the state of figgy-db-staging3
+  hosts: figgy-db-staging3.princeton.edu
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  ignore_unreachable: true
+  vars: *figgy_rollback_vars
+  tasks:
+    - name: Check that staging3 answers
+      ansible.builtin.ping:
+      register: figgy_staging3_ping
+
+    - name: Record whether staging3 answered
+      ansible.builtin.set_fact:
+        figgy_rollback_reachable: "{{ not (figgy_staging3_ping.unreachable | default(false)) }}"
+
+    - name: Read state
+      ansible.builtin.include_tasks: utils/tasks/figgy_db_staging_state.yml
+      when: figgy_rollback_reachable
+
+- name: Figgy rollback | fence figgy-db-staging3 if it was promoted
+  hosts: figgy-db-staging3.princeton.edu
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars: *figgy_rollback_vars
+  tasks:
+    - name: An unreachable staging3 must be confirmed powered off
+      ansible.builtin.assert:
+        that:
+          - figgy_rollback_staging3_powered_off | default(false) | bool
+        fail_msg: >-
+          {{ inventory_hostname }} did not answer, so it cannot be fenced from
+          here. If it may have been promoted, power the VM off in Proxmox, then
+          re-run with -e figgy_rollback_staging3_powered_off=true (and
+          -e figgy_rollback_discard_new_writes=true if it was promoted).
+      when: not figgy_rollback_reachable
+
+    - name: Record whether staging3 is a running primary
+      ansible.builtin.set_fact:
+        figgy_rollback_fence: >-
+          {{ figgy_rollback_reachable and figgy_db_online and not figgy_db_recovery }}
+
+    - name: Require explicit consent to discard writes made since the cutover
+      ansible.builtin.assert:
+        that:
+          - figgy_rollback_discard_new_writes | default(false) | bool
+        fail_msg: >-
+          {{ inventory_hostname }} is a running primary: Figgy has written to
+          it since the cutover, and rolling back discards those writes. Re-run
+          with -e figgy_rollback_discard_new_writes=true to accept that.
+      when: figgy_rollback_fence
+
+    - name: Old primary must not be running alongside a promoted staging3
+      ansible.builtin.assert:
+        that:
+          - not hostvars[figgy_old_primary].figgy_db_online
+        fail_msg: >-
+          Both {{ figgy_old_primary }} and {{ inventory_hostname }} are running
+          primaries. Stop and investigate by hand.
+      when: figgy_rollback_fence
+
+    - name: Stop here in --check
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode
+
+    - name: Stop PostgreSQL on the promoted staging3
+      ansible.builtin.systemd:
+        name: "{{ figgy_pg_unit }}"
+        state: stopped
+      when: figgy_rollback_fence
+
+    - name: Keep it from starting at boot
+      ansible.builtin.replace:
+        path: "{{ figgy_pg_start_conf }}"
+        regexp: '^auto$'
+        replace: 'manual'
+        backup: true
+      when: figgy_rollback_fence
+
+- name: Figgy rollback | start the old VMware primary
+  hosts: figgy-db-staging1.princeton.edu
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars: *figgy_rollback_vars
+  tasks:
+    - name: Stop here in --check
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode
+
+    - name: Start this cluster at boot again (Debian start.conf)
+      ansible.builtin.replace:
+        path: "{{ figgy_pg_start_conf }}"
+        regexp: '^manual$'
+        replace: 'auto'
+        backup: true
+
+    - name: Enable and start PostgreSQL
+      ansible.builtin.systemd:
+        name: "{{ figgy_pg_unit }}"
+        enabled: true
+        state: started
+
+    - name: Wait until it accepts connections as a primary
+      ansible.builtin.command:
+        argv: [psql, -XAtqc, "SELECT pg_is_in_recovery()"]
+      become: true
+      become_user: postgres
+      register: figgy_old_recovery
+      changed_when: false
+      retries: 12
+      delay: 5
+      until: figgy_old_recovery.stdout == 'f'
+
+# PRODUCTION Nomad cluster (staging node pool). The committed config names
+# figgy-db-staging1; nomad_pgcat.yml checks that it is a primary.
+- name: Figgy rollback | repoint PgCat
+  ansible.builtin.import_playbook: nomad_pgcat.yml
+
+- name: Figgy rollback | next steps
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars: *figgy_rollback_vars
+  tasks:
+    - name: Report
+      vars:
+        figgy_s3: "{{ hostvars[figgy_new_primary] }}"
+        figgy_diverged: >-
+          {{ figgy_s3.figgy_rollback_fence | default(false)
+             or not (figgy_s3.figgy_rollback_reachable | default(true)) }}
+      ansible.builtin.debug:
+        msg: >-
+          Figgy staging is back on {{ figgy_old_primary }} through PgCat.
+          {{ "figgy-db-staging3 was promoted or could not be checked, and is
+          now stopped: treat it as diverged. Drop the slot figgy_db_staging3 on "
+          ~ figgy_old_primary ~ " (it holds WAL for a copy that can never
+          resume) and re-seed staging3 and staging4 (runbook)."
+          if figgy_diverged | bool
+          else "figgy-db-staging3 was never promoted and keeps streaming from "
+          ~ figgy_old_primary ~ "; the cutover can be retried." }}

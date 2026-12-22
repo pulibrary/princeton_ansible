@@ -1,0 +1,397 @@
+---
+#
+#   ansible-playbook playbooks/figgy_db_staging_cutover.yml \
+#     -e figgy_cutover_confirm=figgy-db-staging3.princeton.edu --check
+#   ansible-playbook playbooks/figgy_db_staging_cutover.yml \
+#     -e figgy_cutover_confirm=figgy-db-staging3.princeton.edu
+#
+# Order, and why it differs from "promote, repoint, then stop the old":
+#   1. Preflight (read-only): the committed config already names
+#      figgy-db-staging3 as the figgy primary, staging1 -> staging3 ->
+#      staging4 are all streaming, versions match.
+#   2. Stop PostgreSQL on old figgy-db-staging1 (clean "fast" shutdown) and
+#      disable it. This comes FIRST: while the old primary accepts writes,
+#      staging3 can never "match" it, and promoting staging3 while staging1
+#      still runs would give two writable primaries. A clean shutdown sends
+#      its final checkpoint to the standby, so staging3 can match it exactly.
+#   3. Wait until staging3 has replayed the old primary's final checkpoint
+#      (the LSN check), then promote staging3.
+#   4. Redeploy PgCat (playbooks/nomad_pgcat.yml): the figgy upstream is
+#      already figgy-db-staging3 in the committed config. Nomad rolls the two
+#      allocations one at a time; nomad_pgcat.yml refuses an upstream that is
+#      still in recovery.
+#   5. Check figgy-db-staging4 follows staging3 on the new timeline. It was
+#      seeded from staging3, so it needs no repointing: a standby follows its
+#      upstream's promotion (recovery_target_timeline = latest).
+#   6. Stop and disable PostgreSQL on old figgy-db-staging2. It was already a
+#      dead standby (no WAL receiver) before i8257 and is not used for
+#      rollback; this only stops it lingering in recovery.
+# Re-running after a partial run resumes: each step checks the state first.
+#
+# The Figgy outage runs from step 2 until the first PgCat allocation has
+# rolled in step 4. Rollback: playbooks/figgy_db_staging_rollback.yml.
+
+- name: Figgy cutover | preflight inputs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  vars: &figgy_cutover_vars
+    figgy_old_primary: figgy-db-staging1.princeton.edu
+    figgy_old_standby: figgy-db-staging2.princeton.edu
+    figgy_new_primary: figgy-db-staging3.princeton.edu
+    figgy_new_standby: figgy-db-staging4.princeton.edu
+    figgy_pg_version: "15"
+    figgy_pg_unit: "postgresql@{{ figgy_pg_version }}-main"
+    figgy_pg_start_conf: "/etc/postgresql/{{ figgy_pg_version }}/main/start.conf"
+    # application_name each standby streams as; the bootstrap playbook's
+    # standby_application_name (see the runbook).
+    figgy_new_primary_app_name: figgy_db_staging3
+    figgy_new_standby_app_name: figgy_db_staging4
+    # How far behind staging3 may be before the old primary is stopped.
+    figgy_cutover_max_lag_bytes: 16777216
+    # Committed config (read from disk, not from the inventory).
+    figgy_pgcat_vars: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../group_vars/nomad_pgcat/staging.yml') | from_yaml }}"
+    figgy_app_vars: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../group_vars/figgy/staging.yml') | from_yaml }}"
+  tasks:
+    - name: Require the confirmation and refuse --limit
+      ansible.builtin.assert:
+        that:
+          - figgy_cutover_confirm | default('') == figgy_new_primary
+          - ansible_limit is not defined
+        fail_msg: >-
+          Pass -e figgy_cutover_confirm={{ figgy_new_primary }} and no --limit
+          (every play below names its own hosts).
+
+    - name: Require the committed config to already name the new primary
+      ansible.builtin.assert:
+        that:
+          - figgy_pgcat_vars.pgcat_figgy_staging_primary == figgy_new_primary
+          - figgy_app_vars.postgres_host == figgy_new_primary
+        fail_msg: >-
+          Commit the cutover change first (runbook, "Prepare the cutover
+          commit"): pgcat_figgy_staging_primary in group_vars/nomad_pgcat/
+          staging.yml is {{ figgy_pgcat_vars.pgcat_figgy_staging_primary }} and
+          postgres_host in group_vars/figgy/staging.yml is
+          {{ figgy_app_vars.postgres_host }}; both must be {{ figgy_new_primary }}.
+
+- name: Figgy cutover | read the state of every database host
+  hosts:
+    - figgy-db-staging1.princeton.edu
+    - figgy-db-staging3.princeton.edu
+    - figgy-db-staging4.princeton.edu
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars: *figgy_cutover_vars
+  tasks:
+    - name: Read state
+      ansible.builtin.include_tasks: utils/tasks/figgy_db_staging_state.yml
+
+    - name: Read the standbys streaming from this host
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -XAtq
+          - -F
+          - "|"
+          - -c
+          - >-
+            SELECT application_name, state,
+                   pg_wal_lsn_diff(
+                     CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()
+                          ELSE pg_current_wal_lsn() END,
+                     coalesce(replay_lsn, '0/0'))::bigint
+              FROM pg_stat_replication
+      become: true
+      become_user: postgres
+      register: figgy_db_senders
+      changed_when: false
+      check_mode: false
+      when: figgy_db_online
+
+- name: Figgy cutover | decide where to start
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  vars: *figgy_cutover_vars
+  tasks:
+    - name: Work out the phase from the hosts' state
+      vars:
+        old: "{{ hostvars[figgy_old_primary] }}"
+        new: "{{ hostvars[figgy_new_primary] }}"
+        nxt: "{{ hostvars[figgy_new_standby] }}"
+      ansible.builtin.set_fact:
+        figgy_cutover_phase: >-
+          {%- if old.figgy_db_online and not old.figgy_db_recovery
+                and new.figgy_db_online and new.figgy_db_recovery
+                and nxt.figgy_db_online and nxt.figgy_db_recovery -%}ready
+          {%- elif not old.figgy_db_online and old.figgy_db_shut_down | default(false)
+                and new.figgy_db_online and new.figgy_db_recovery -%}old_stopped
+          {%- elif not old.figgy_db_online
+                and new.figgy_db_online and not new.figgy_db_recovery -%}promoted
+          {%- else -%}unexpected{%- endif -%}
+
+    - name: Report the phase
+      ansible.builtin.debug:
+        msg: >-
+          Phase '{{ figgy_cutover_phase }}'. {{ figgy_old_primary }}:
+          online={{ hostvars[figgy_old_primary].figgy_db_online }}
+          recovery={{ hostvars[figgy_old_primary].figgy_db_recovery }};
+          {{ figgy_new_primary }}: online={{ hostvars[figgy_new_primary].figgy_db_online }}
+          recovery={{ hostvars[figgy_new_primary].figgy_db_recovery }};
+          {{ figgy_new_standby }}: online={{ hostvars[figgy_new_standby].figgy_db_online }}
+          recovery={{ hostvars[figgy_new_standby].figgy_db_recovery }}.
+
+    - name: Stop on a state this playbook does not know how to continue from
+      ansible.builtin.fail:
+        msg: >-
+          The hosts are in no state the cutover expects (for example two
+          primaries, or a standby that is down). Nothing was changed. Compare
+          with the runbook's verification queries before doing anything.
+      when: figgy_cutover_phase == 'unexpected'
+
+    - name: Check replication and versions before anything is stopped
+      vars:
+        old: "{{ hostvars[figgy_old_primary] }}"
+        new: "{{ hostvars[figgy_new_primary] }}"
+        nxt: "{{ hostvars[figgy_new_standby] }}"
+        old_rows: "{{ old.figgy_db_senders.stdout_lines | default([]) }}"
+        new_rows: "{{ new.figgy_db_senders.stdout_lines | default([]) }}"
+        staging3_row: "{{ (old_rows | select('match', figgy_new_primary_app_name ~ '[|]') | first | default('||')).split('|') }}"
+        staging4_row: "{{ (new_rows | select('match', figgy_new_standby_app_name ~ '[|]') | first | default('||')).split('|') }}"
+      ansible.builtin.assert:
+        that:
+          - (old.figgy_db_version | int) // 10000 == (figgy_pg_version | int)
+          - (new.figgy_db_version | int) // 10000 == (figgy_pg_version | int)
+          - (nxt.figgy_db_version | int) // 10000 == (figgy_pg_version | int)
+          - (new.figgy_db_max_conn | int) >= (old.figgy_db_max_conn | int)
+          - (nxt.figgy_db_max_conn | int) >= (new.figgy_db_max_conn | int)
+          - staging3_row[1] == 'streaming'
+          - (staging3_row[2] | int) <= (figgy_cutover_max_lag_bytes | int)
+          - staging4_row[1] == 'streaming'
+        fail_msg: >-
+          Not ready. On {{ figgy_old_primary }}: {{ figgy_new_primary_app_name }}
+          is {{ staging3_row }} (want streaming, lag <= {{ figgy_cutover_max_lag_bytes }}).
+          On {{ figgy_new_primary }}: {{ figgy_new_standby_app_name }} is
+          {{ staging4_row }} (want streaming). Versions
+          {{ old.figgy_db_version }}/{{ new.figgy_db_version }}/{{ nxt.figgy_db_version }}
+          must share major {{ figgy_pg_version }}; max_connections must not
+          shrink along the chain.
+      when: figgy_cutover_phase == 'ready'
+
+    - name: Share the phase with the later plays
+      ansible.builtin.set_fact:
+        figgy_cutover_phase: "{{ figgy_cutover_phase }}"
+      delegate_to: "{{ item }}"
+      delegate_facts: true
+      loop:
+        - "{{ figgy_old_primary }}"
+        - "{{ figgy_old_standby }}"
+        - "{{ figgy_new_primary }}"
+        - "{{ figgy_new_standby }}"
+
+- name: Figgy cutover | stop and disable the old VMware primary
+  hosts: figgy-db-staging1.princeton.edu
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars: *figgy_cutover_vars
+  tasks:
+    - name: Stop here in --check (everything below changes hosts)
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode
+
+    - name: Stop PostgreSQL cleanly (fast shutdown, never immediate)
+      ansible.builtin.systemd:
+        name: "{{ figgy_pg_unit }}"
+        state: stopped
+      when: figgy_cutover_phase == 'ready'
+
+    - name: Do not start this cluster at boot (Debian start.conf)
+      ansible.builtin.replace:
+        path: "{{ figgy_pg_start_conf }}"
+        regexp: '^auto$'
+        replace: 'manual'
+        backup: true
+
+    - name: Disable the cluster's unit
+      ansible.builtin.systemd:
+        name: "{{ figgy_pg_unit }}"
+        enabled: false
+
+    - name: Re-read the old primary's state
+      ansible.builtin.include_tasks: utils/tasks/figgy_db_staging_state.yml
+
+    - name: Confirm it stopped cleanly and record its final checkpoint
+      ansible.builtin.assert:
+        that:
+          - not figgy_db_online
+          - figgy_db_shut_down
+          - figgy_db_checkpoint | length > 0
+        fail_msg: >-
+          {{ inventory_hostname }} is not cleanly shut down
+          ({{ figgy_db_control.stdout_lines | default([]) | select('search', 'state') | list }}).
+          Do not promote. Start it again (rollback playbook) and investigate.
+        success_msg: "Old primary's final checkpoint: {{ figgy_db_checkpoint }}"
+
+- name: Figgy cutover | promote figgy-db-staging3
+  hosts: figgy-db-staging3.princeton.edu
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars: *figgy_cutover_vars
+  tasks:
+    - name: Stop here in --check (everything below changes hosts)
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode
+
+    - name: Confirm this is the confirmed host
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == figgy_cutover_confirm
+          - hostvars[figgy_old_primary].figgy_db_checkpoint | default('') | length > 0
+        quiet: true
+
+    - name: Wait until the old primary's final checkpoint has been replayed
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -XAtq
+          - -c
+          - >-
+            SELECT pg_last_wal_replay_lsn() >=
+                   '{{ hostvars[figgy_old_primary].figgy_db_checkpoint }}'::pg_lsn
+      become: true
+      become_user: postgres
+      register: figgy_replayed
+      changed_when: false
+      retries: 30
+      delay: 5
+      until: figgy_replayed.stdout == 't'
+      when: figgy_cutover_phase in ['ready', 'old_stopped']
+
+    - name: Promote
+      ansible.builtin.command:
+        argv: [psql, -XAtqc, "SELECT pg_promote(true, 60)"]
+      become: true
+      become_user: postgres
+      register: figgy_promote
+      changed_when: true
+      failed_when: figgy_promote.stdout != 't'
+      when: figgy_cutover_phase in ['ready', 'old_stopped']
+
+    - name: Confirm it is now a primary
+      ansible.builtin.command:
+        argv: [psql, -XAtqc, "SELECT pg_is_in_recovery()"]
+      become: true
+      become_user: postgres
+      register: figgy_new_recovery
+      changed_when: false
+      failed_when: figgy_new_recovery.stdout != 'f'
+
+# Redeploy PgCat from the committed config, which names figgy-db-staging3.
+# This play runs on the PRODUCTION Nomad cluster (staging node pool). In
+# --check it only plans; its primary check reports instead of failing.
+- name: Figgy cutover | repoint PgCat
+  ansible.builtin.import_playbook: nomad_pgcat.yml
+
+- name: Figgy cutover | figgy-db-staging4 follows the new primary
+  hosts: figgy-db-staging4.princeton.edu
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars: *figgy_cutover_vars
+  tasks:
+    - name: Stop here in --check
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode
+
+    - name: Read the new primary's timeline
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -XAtqc
+          - "SELECT ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::int"
+      delegate_to: "{{ figgy_new_primary }}"
+      become: true
+      become_user: postgres
+      register: figgy_new_tli
+      changed_when: false
+
+    - name: Wait until this standby streams on that timeline
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -XAtq
+          - -F
+          - "|"
+          - -c
+          - >-
+            SELECT pg_is_in_recovery(), status, received_tli
+              FROM pg_stat_wal_receiver
+      become: true
+      become_user: postgres
+      register: figgy_standby_rx
+      changed_when: false
+      retries: 30
+      delay: 10
+      until: figgy_standby_rx.stdout == 't|streaming|' ~ figgy_new_tli.stdout
+
+    - name: Confirm the new primary sees this standby
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -XAtq
+          - -c
+          - >-
+            SELECT state FROM pg_stat_replication
+             WHERE application_name = '{{ figgy_new_standby_app_name }}'
+      delegate_to: "{{ figgy_new_primary }}"
+      become: true
+      become_user: postgres
+      register: figgy_new_sender
+      changed_when: false
+      failed_when: figgy_new_sender.stdout != 'streaming'
+
+- name: Figgy cutover | stop and disable the old VMware standby
+  hosts: figgy-db-staging2.princeton.edu
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  vars: *figgy_cutover_vars
+  tasks:
+    - name: Stop here in --check
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode
+
+    - name: Stop PostgreSQL
+      ansible.builtin.systemd:
+        name: "{{ figgy_pg_unit }}"
+        state: stopped
+
+    - name: Do not start this cluster at boot (Debian start.conf)
+      ansible.builtin.replace:
+        path: "{{ figgy_pg_start_conf }}"
+        regexp: '^auto$'
+        replace: 'manual'
+        backup: true
+
+    - name: Disable the cluster's unit
+      ansible.builtin.systemd:
+        name: "{{ figgy_pg_unit }}"
+        enabled: false
+
+    - name: Next steps
+      ansible.builtin.debug:
+        msg: >-
+          Cutover done: {{ figgy_new_primary }} is the figgy staging primary,
+          {{ figgy_new_standby }} streams from it, PgCat points at it, and the
+          VMware hosts are stopped and disabled (not deleted). Merge the
+          cutover commit now and run the runbook's verification. Rename is a
+          follow-up PR (runbook, "Rename").
