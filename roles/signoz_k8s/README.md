@@ -40,6 +40,18 @@ All variables are defined in `defaults/main.yml` and can be overridden in your p
 
 > **Note:** The `global.storageClass` value is set only in the Helm values template; the role does not create the storage class itself – it must exist in the cluster.
 
+## Chart versions and the v0.156.0 upgrade
+
+Each environment pins `signoz_chart_version` (and, for chart 1.x, the image
+tags `signoz_image_tag`, `signoz_otel_collector_image_tag`,
+`signoz_clickhouse_image_tag`, `signoz_zookeeper_image_tag`, which may carry a
+`@sha256:` digest) in `group_vars/signoz/<env>.yml`. The values template
+renders the chart 0.x or 1.x layout from that pin. Crossing chart 1.0.0 needs
+`-e signoz_chart_major_change_confirmed=true`; going back below it is refused
+(`tasks/chart_guard.yml`). `playbooks/signoz_preflight.yml` is a read-only
+GO/NO-GO check before an upgrade. The procedure, version matrix, validation
+and rollback are in [UPGRADE-0.156.md](UPGRADE-0.156.md).
+
 ## ClickHouse diagnostic log retention
 
 ClickHouse writes its own diagnostics to `system.*_log` tables
@@ -274,7 +286,9 @@ average. The enqueue counter exists only after its first failure, so
 `increase()` alone would miss the first drop; the second clause catches it.
 
 Rules use only existing notification channels named in
-`signoz_alert_channels`; the run fails if any is missing. The API key goes in
+`signoz_alert_channels` (each channel's display name, as listed by
+`GET /api/v2/notification_channels`; v0.156 closes `/api/v1/channels`); the run
+fails if any is missing. The API key goes in
 `signoz_api_key` (from the vault). Check mode reports drift without writing.
 Rules SigNoz converted from the v1 schema may spell operators and match types
 as legacy codes (`"5"`, `"2"`) and durations as `5m0s`; the comparison
@@ -668,11 +682,11 @@ One member should report `Mode: leader` and two `Mode: follower`.
 ## Storage
 
 The production PV and PVC declare `450Gi` (there is no 750 GiB value in this
-repository). The XFS filesystem behind it on k8s-prod4 is 950 GiB. The value is
+repository). The XFS filesystem behind it on k8s-prod4 is 2.0 TiB (grown from 950 GiB; 52% used on 2026-12-21). The value is
 deliberately left as it is:
 
 - a local PV's capacity is a scheduling label; Kubernetes neither enforces it
-  nor resizes the filesystem, so ClickHouse can already use all 950 GiB;
+  nor resizes the filesystem, so ClickHouse can already use the whole filesystem;
 - the StorageClass has `allowVolumeExpansion: false`, so a larger PVC request
   would be rejected, and the role's PVC checks expect the value unchanged.
 

@@ -1,0 +1,26 @@
+---
+# Read-only SigNoz upgrade preflight. Changes nothing; fails (NO-GO) with
+# every reason it found. See roles/signoz_k8s/UPGRADE-0.156.md.
+#
+#   ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=staging
+#   ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=production \
+#     -e signoz_preflight_json_body_ratio=<from staging> \
+#     <the three preflight_args printed by playbooks/signoz_backup.yml> \
+#     -e signoz_preflight_backup_restore_verified=true
+#
+# signoz_chart_version is the target to check against; it defaults to the
+# environment's pin. To check production against the staging target without
+# changing the pin: -e signoz_chart_version=1.1.2 (plus the image tags).
+- name: SigNoz upgrade preflight
+  hosts: k8s_microk8s_primary_{{ runtime_env | default('staging') }}
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../group_vars/signoz/{{ runtime_env | default('staging') }}.yml
+    - ../group_vars/signoz/vault.yml
+  tasks:
+    - name: Run the read-only preflight
+      ansible.builtin.include_role:
+        name: signoz_k8s
+        tasks_from: preflight

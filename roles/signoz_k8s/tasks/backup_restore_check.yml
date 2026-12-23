@@ -1,0 +1,187 @@
+---
+# Restore check for a backup taken by backup.yml
+# (playbooks/signoz_backup_restore_check.yml). Staging only, for either
+# environment's backup:
+# - RESTOREs the small databases in signoz_backup_restore_databases under
+#   restore_check_* names and counts their tables and rows;
+# - downloads the SQLite backup and runs PRAGMA integrity_check on it;
+# - drops the restore_check_* databases and the download, whatever happened.
+# It never touches a database that does not start with restore_check_.
+- name: Restore check | Assert the settings
+  ansible.builtin.assert:
+    that:
+      - signoz_backup_env == 'staging'
+      - signoz_backup_restore_url is match('^' ~ signoz_backup_endpoint ~ '/' ~ signoz_backup_bucket ~ '/signoz/[a-z]+/[0-9TZ]+$')
+      - signoz_backup_hmac_id | length > 0
+      - signoz_backup_hmac_secret | length > 0
+      - signoz_backup_restore_databases | length > 0
+    fail_msg: >-
+      Run on staging with -e signoz_backup_restore_url=<location from the
+      backup run's Report>, e.g.
+      {{ signoz_backup_endpoint }}/{{ signoz_backup_bucket }}/signoz/production/20261223T150000Z.
+    quiet: true
+
+- name: Restore check | Set names
+  ansible.builtin.set_fact:
+    signoz_rc_names: "{{ signoz_backup_restore_databases | map('regex_replace', '^signoz_', '') | map('regex_replace', '^', 'restore_check_') | list }}"
+    signoz_rc_sqlite_name: "signoz-{{ signoz_backup_restore_url | basename }}.db"
+    signoz_rc_dir: "{{ signoz_backup_local_dir }}/restore-check-{{ signoz_backup_restore_url | basename }}"
+
+- name: Restore check | Look for leftovers of an earlier check
+  ansible.builtin.command:
+    argv: "{{ signoz_clickhouse_client_argv + ['--query', \"SELECT name FROM system.databases WHERE startsWith(name, 'restore_check_')\"] }}"
+  register: signoz_rc_left
+  changed_when: false
+  check_mode: false
+
+# A ReplicatedMergeTree path without {uuid} would be shared by the restored
+# copy and the live table. The restore would then fail on the existing
+# replica; refuse before trying.
+- name: Restore check | Read replicated table paths
+  ansible.builtin.command:
+    argv: >-
+      {{ signoz_clickhouse_client_argv + ['--query',
+         "SELECT database || '.' || name FROM system.tables WHERE database IN ('" ~ signoz_backup_restore_databases | join("','")
+         ~ "') AND engine LIKE 'Replicated%' AND position(engine_full, '{uuid}') = 0"] }}
+  register: signoz_rc_paths
+  changed_when: false
+  check_mode: false
+
+- name: Restore check | Refuse an unsafe restore
+  ansible.builtin.assert:
+    that:
+      - signoz_rc_left.stdout | trim | length == 0
+      - signoz_rc_paths.stdout | trim | length == 0
+    fail_msg: >-
+      {{ ('Drop the leftover databases first: ' ~ (signoz_rc_left.stdout | trim | split('\n') | join(', ')) ~ '. ')
+         if signoz_rc_left.stdout | trim | length > 0 else '' }}{{
+         ('Replicated tables without {uuid} in their ZooKeeper path: ' ~ (signoz_rc_paths.stdout | trim | split('\n') | join(', ')))
+         if signoz_rc_paths.stdout | trim | length > 0 else '' }}
+    quiet: true
+
+- name: Restore check | Restore, check and clean up
+  block:
+    - name: Restore check | Start the ClickHouse restore
+      ansible.builtin.command:
+        argv: "{{ signoz_clickhouse_client_stdin_argv }}"
+        stdin: >-
+          RESTORE {% for p in signoz_backup_restore_databases | zip(signoz_rc_names) %}DATABASE {{ p[0] }} AS {{ p[1] }}{{ ', ' if not loop.last }}{% endfor %}
+          FROM S3('{{ signoz_backup_restore_url }}/clickhouse/', '{{ signoz_backup_hmac_id }}', '{{ signoz_backup_hmac_secret }}')
+          ASYNC
+      register: signoz_rc_start
+      changed_when: true
+      no_log: true
+
+    - name: Restore check | Read the restore id
+      ansible.builtin.set_fact:
+        signoz_rc_id: "{{ (signoz_rc_start.stdout | trim).split('\t') | first }}"
+
+    - name: Restore check | Wait for the restore
+      ansible.builtin.command:
+        argv: "{{ signoz_clickhouse_client_argv + ['--query', \"SELECT status, error FROM system.backups WHERE id = '\" ~ signoz_rc_id ~ \"' FORMAT JSON\"] }}"
+      register: signoz_rc_poll
+      changed_when: false
+      check_mode: false
+      until: >-
+        signoz_rc_poll.rc == 0
+        and (signoz_rc_poll.stdout | from_json).data | length > 0
+        and (signoz_rc_poll.stdout | from_json).data[0].status != 'RESTORING'
+      retries: "{{ signoz_backup_poll_retries }}"
+      delay: "{{ signoz_backup_poll_delay }}"
+
+    - name: Restore check | Read the restored tables
+      ansible.builtin.command:
+        argv: >-
+          {{ signoz_clickhouse_client_argv + ['--output_format_json_quote_64bit_integers=0', '--query',
+             "SELECT database, count() AS tables, sum(total_rows) AS rows FROM system.tables WHERE startsWith(database, 'restore_check_')
+              GROUP BY database ORDER BY database FORMAT JSON"] }}
+      register: signoz_rc_tables
+      changed_when: false
+      check_mode: false
+
+    - name: Restore check | Create the download directory
+      ansible.builtin.file:
+        path: "{{ signoz_rc_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Restore check | Download the SQLite backup
+      ansible.builtin.command:
+        argv: [curl, --config, "-"]
+        stdin: |
+          url = "{{ signoz_backup_restore_url }}/sqlite/{{ signoz_rc_sqlite_name }}"
+          output = "{{ signoz_rc_dir }}/{{ signoz_rc_sqlite_name }}"
+          aws-sigv4 = "aws:amz:auto:s3"
+          user = "{{ signoz_backup_hmac_id }}:{{ signoz_backup_hmac_secret }}"
+          fail
+          silent
+          show-error
+      changed_when: true
+      no_log: true
+
+    - name: Restore check | Check the downloaded SQLite database
+      ansible.builtin.command:
+        argv:
+          - sqlite3
+          - "{{ signoz_rc_dir }}/{{ signoz_rc_sqlite_name }}"
+          - PRAGMA integrity_check; SELECT count(*) FROM sqlite_master WHERE type = 'table';
+      register: signoz_rc_sqlite
+      changed_when: false
+
+    - name: Restore check | Checksum the downloaded SQLite database
+      ansible.builtin.stat:
+        path: "{{ signoz_rc_dir }}/{{ signoz_rc_sqlite_name }}"
+        checksum_algorithm: sha256
+      register: signoz_rc_sqlite_stat
+
+    - name: Restore check | Evaluate
+      vars:
+        ch_status: "{{ (signoz_rc_poll.stdout | from_json).data[0] }}"
+        restored: "{{ (signoz_rc_tables.stdout | from_json).data }}"
+        sqlite_lines: "{{ signoz_rc_sqlite.stdout_lines }}"
+      ansible.builtin.set_fact:
+        signoz_rc_report:
+          clickhouse_status: "{{ ch_status.status }}"
+          clickhouse_error: "{{ ch_status.error }}"
+          restored: "{{ restored }}"
+          sqlite_integrity: "{{ sqlite_lines | first | default('') }}"
+          sqlite_tables: "{{ sqlite_lines[1] | default('') }}"
+          sqlite_sha256: "{{ signoz_rc_sqlite_stat.stat.checksum | default('') }}"
+        signoz_rc_problems: >-
+          {{ ([] if ch_status.status == 'RESTORED' else ['ClickHouse restore ended ' ~ ch_status.status ~ ': ' ~ ch_status.error])
+             + (signoz_rc_names | difference(restored | map(attribute='database') | list)
+                | map('regex_replace', '^', 'nothing restored into ') | list)
+             + ([] if (sqlite_lines | first | default('')) == 'ok' else ['SQLite integrity_check: ' ~ (sqlite_lines | first | default('no output'))])
+             + ([] if (sqlite_lines[1] | default('0') | int) > 0 else ['SQLite backup has no tables'])
+             + (['SQLite sha256 differs from the backup run']
+                if signoz_backup_restore_sqlite_sha256 | default('') | length > 0
+                   and signoz_rc_sqlite_stat.stat.checksum | default('') != signoz_backup_restore_sqlite_sha256 else []) }}
+
+  always:
+    - name: Restore check | Drop the restore_check databases
+      ansible.builtin.command:
+        argv: "{{ signoz_clickhouse_client_argv + ['--query', 'DROP DATABASE IF EXISTS ' ~ item ~ ' SYNC'] }}"
+      loop: "{{ signoz_rc_names | select('match', '^restore_check_[a-z_]+$') | list }}"
+      changed_when: true
+
+    - name: Restore check | Remove the download
+      ansible.builtin.file:
+        path: "{{ signoz_rc_dir }}"
+        state: absent
+
+- name: Restore check | Report
+  ansible.builtin.debug:
+    msg:
+      backup: "{{ signoz_backup_restore_url }}"
+      result: "{{ signoz_rc_report }}"
+      problems: "{{ signoz_rc_problems }}"
+      next: >-
+        {{ 'Restore verified. Add -e signoz_preflight_backup_restore_verified=true to the preflight of the environment the backup came from.'
+           if signoz_rc_problems | length == 0 else 'Not verified.' }}
+
+- name: Restore check | Verdict
+  ansible.builtin.assert:
+    that:
+      - signoz_rc_problems | length == 0
+    fail_msg: "Restore check failed: {{ signoz_rc_problems | join('; ') }}"
+    success_msg: Restore verified.

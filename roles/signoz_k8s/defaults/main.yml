@@ -6,6 +6,35 @@ signoz_chart_repo_name: signoz
 signoz_chart_repo_url: https://charts.signoz.io
 signoz_chart_ref: signoz/signoz
 signoz_chart_version: "0.151.0"
+# Image pins. Empty means the chart's own default for signoz_chart_version.
+# A value may carry a digest, for example "v0.156.0@sha256:...": the chart
+# joins repository and tag with ":", which gives a valid name:tag@digest.
+# Not signoz_clickhouse_image_tag: chart 1.x copies that tag into the
+# app.kubernetes.io/version label, and Kubernetes rejects a label with
+# "@sha256:". ClickHouse is pinned by tag only (chart_guard.yml checks).
+# Only applied with chart 1.x values (see templates/signoz-values.yaml.j2),
+# so environments still on 0.151.0 render exactly as before.
+signoz_image_tag: ""
+signoz_otel_collector_image_tag: ""
+signoz_clickhouse_image_tag: ""
+signoz_zookeeper_image_tag: ""
+# Chart 1.0.0 changed the ZooKeeper default to 0 (no preallocation). Keeping
+# the 0.151.0 value leaves the existing ZooKeeper StatefulSet's
+# configuration unchanged across the upgrade.
+signoz_zookeeper_pre_alloc_size: 65536
+# Chart 1.x installs a pre-delete hook that deletes the ClickHouseInstallation
+# (and Keeper) on "helm uninstall". Off, with helm.sh/resource-policy: keep on
+# the CHI, so an uninstall never removes ClickHouse.
+signoz_helm_uninstall_hook_enabled: false
+# Extra environment for the SigNoz container, merged after the role's own.
+# This is where a temporary v0.156.0 escape hatch goes, for example
+# signoz_flagger_config_boolean_enable__legacy__channel__endpoints: true
+# (see UPGRADE-0.156.md). Empty: the new defaults apply.
+signoz_extra_env: {}
+# Crossing chart 0.x -> 1.x (or going back) is a one-way schema and
+# coordination change. The role refuses to cross it unless this is set for
+# that run (-e signoz_chart_major_change_confirmed=true).
+signoz_chart_major_change_confirmed: false
 signoz_clickhousetraces_timeout: "10s"
 signoz_clickhouse_cpu_request: "100m"
 signoz_clickhouse_memory_request: "200Mi"
@@ -222,3 +251,128 @@ signoz_clickhouse_local_pv_group: "101"
 signoz_clickhouse_local_pv_mode: "2770"
 signoz_clickhouse_local_storage_node: ""
 signoz_clickhouse_chi_name: signoz-clickhouse
+
+# Read-only upgrade preflight (tasks/preflight.yml, playbooks/signoz_preflight.yml).
+# Each threshold is tied to something already documented in this role; see
+# UPGRADE-0.156.md for why. None may be relaxed to let an upgrade through.
+#
+# Disk: used + estimated JSON log body growth + merge reserve must stay at or
+# below the Checkmk warning level, so the upgrade itself cannot push the
+# filesystem into WARN.
+signoz_preflight_max_projected_used_percent: "{{ signoz_checkmk_clickhouse_disk_warn_percent }}"
+# A merge writes its result before dropping its sources; reserve one copy of
+# the largest active part.
+signoz_preflight_merge_reserve_factor: 1.0
+# (body_v2 + body_promoted) / body, compressed, measured on staging after a
+# full day of dual ingestion (the preflight prints it there). Empty: use the
+# value measured on this cluster, if any.
+signoz_preflight_json_body_ratio: ""
+# Production must not proceed on an unknown estimate. Staging, where the
+# ratio is measured, sets this false.
+signoz_preflight_require_json_ratio: true
+# Backups (Phase B). The ClickHouse backup must appear in system.backup_log
+# as BACKUP_CREATED within the age limit; the SQLite file is the copy of
+# /var/lib/signoz/signoz.db taken from the signoz-0 pod onto the host.
+# false: the environment accepts losing its SigNoz data, so a missing or
+# unverified backup is not a NO-GO. The Report still shows any backup found.
+signoz_preflight_require_backups: true
+signoz_preflight_backup_max_age_hours: 24
+signoz_preflight_clickhouse_backup_match: ""
+signoz_preflight_sqlite_backup_path: ""
+signoz_preflight_sqlite_backup_sha256: ""
+# Set to true at run time only after both backups were restored somewhere
+# else and checked (UPGRADE-0.156.md, Phase B).
+signoz_preflight_backup_restore_verified: false
+# PVCs that must have reclaim policy Retain, besides the ClickHouse one.
+signoz_preflight_retain_pvcs: []
+signoz_preflight_zookeeper_members: 3
+# Single replica: the queue holds this replica's own merges and fetches.
+signoz_preflight_max_replication_queue: 20
+signoz_preflight_max_merge_seconds: 3600
+# Same limit as the Checkmk ingestion CRIT. Staging must have traffic
+# flowing (Phase H's generator) before the preflight can pass.
+signoz_preflight_max_ingestion_lag_seconds: "{{ signoz_checkmk_ingestion_crit_seconds }}"
+signoz_preflight_lookback_seconds: "{{ signoz_checkmk_ingestion_lookback_seconds }}"
+signoz_preflight_collector_sample_seconds: 60
+signoz_preflight_log_window: 15m
+signoz_preflight_clickhouse_queries:
+  disks: SELECT name, path, free_space, total_space FROM system.disks
+  databases: >-
+    SELECT database, sum(bytes_on_disk) AS bytes, sum(rows) AS rows, count() AS parts
+    FROM system.parts WHERE active GROUP BY database ORDER BY bytes DESC
+  tables: >-
+    SELECT database, table, sum(bytes_on_disk) AS bytes, count() AS parts, uniqExact(partition) AS partitions
+    FROM system.parts WHERE active GROUP BY database, table ORDER BY bytes DESC LIMIT 25
+  largest_part: SELECT max(bytes_on_disk) AS bytes FROM system.parts WHERE active
+  parts_per_partition: >-
+    SELECT database, table, partition, count() AS parts FROM system.parts WHERE active
+    GROUP BY database, table, partition ORDER BY parts DESC LIMIT 10
+  parts_to_delay_insert: SELECT value FROM system.merge_tree_settings WHERE name = 'parts_to_delay_insert'
+  merges: >-
+    SELECT database, table, round(elapsed) AS elapsed, round(progress, 3) AS progress,
+    total_size_bytes_compressed, is_mutation FROM system.merges ORDER BY elapsed DESC
+  mutations: >-
+    SELECT database, table, mutation_id, command, create_time, parts_to_do, latest_fail_reason
+    FROM system.mutations WHERE NOT is_done
+  replicas: >-
+    SELECT database, table, is_readonly, is_session_expired, queue_size, inserts_in_queue,
+    merges_in_queue, absolute_delay FROM system.replicas
+  zookeeper_root: SELECT count() AS nodes FROM system.zookeeper WHERE path = '/'
+  ddl_queue: SELECT entry, status, exception_code FROM system.distributed_ddl_queue WHERE status != 'Finished'
+  migration_tables: SELECT database FROM system.tables WHERE name = 'schema_migrations_v2'
+  backups: >-
+    SELECT name, status, event_time, total_size FROM system.backup_log
+    WHERE status = 'BACKUP_CREATED' AND event_time > now() - INTERVAL {{ signoz_preflight_backup_max_age_hours | int }} HOUR
+    ORDER BY event_time DESC LIMIT 5
+  freshness: >-
+    SELECT
+    dateDiff('second', toDateTime(intDiv((SELECT max(timestamp) FROM signoz_logs.logs_v2
+      WHERE ts_bucket_start >= toUInt64(toUnixTimestamp(now()) - {{ signoz_preflight_lookback_seconds | int }})), 1000000000)), now()) AS logs_lag_seconds,
+    dateDiff('second', (SELECT max(timestamp) FROM signoz_traces.signoz_index_v3
+      WHERE ts_bucket_start >= toUInt64(toUnixTimestamp(now()) - {{ signoz_preflight_lookback_seconds | int }})), now()) AS traces_lag_seconds,
+    dateDiff('second', toDateTime(intDiv((SELECT max(unix_milli) FROM signoz_metrics.samples_v4
+      WHERE unix_milli >= (toUnixTimestamp(now()) - {{ signoz_preflight_lookback_seconds | int }}) * 1000), 1000)), now()) AS metrics_lag_seconds
+  # One row per daily partition, newest first.
+  logs_body_by_day: >-
+    SELECT partition, sumIf(column_data_compressed_bytes, column = 'body') AS body,
+    sumIf(column_data_compressed_bytes, column IN ('body_v2', 'body_promoted')) AS body_json
+    FROM system.parts_columns WHERE active AND database = 'signoz_logs' AND table = 'logs_v2'
+    GROUP BY partition ORDER BY partition DESC
+  clickhouse_resources: >-
+    SELECT metric, value FROM system.asynchronous_metrics
+    WHERE metric IN ('MemoryResident', 'CGroupMemoryTotal', 'CGroupMemoryUsed', 'CGroupMaxCPU', 'OSMemoryTotal', 'LoadAverage1', 'LoadAverage15')
+
+# ---- On-demand backups (playbooks/signoz_backup.yml) -------------------------
+# Nothing here runs from the main playbook. A run takes one ClickHouse BACKUP
+# to GCS through its S3 API and one consistent copy of the SigNoz SQLite
+# database, kept on the primary node and uploaded next to the ClickHouse
+# backup. The bucket's lifecycle deletes objects 90 days after upload (plus 30
+# days as noncurrent versions), so a backup lasts about 120 days.
+signoz_backup_env: "{{ runtime_env | default('staging') }}"
+signoz_backup_endpoint: https://storage.googleapis.com
+signoz_backup_bucket: pul-lib-backup
+signoz_backup_prefix: "signoz/{{ signoz_backup_env }}"
+signoz_backup_hmac_id: "{{ vault_signoz_backup_hmac_id | default('') }}"
+signoz_backup_hmac_secret: "{{ vault_signoz_backup_hmac_secret | default('') }}"
+# Empty: every database named signoz_*.
+signoz_backup_clickhouse_databases: []
+# Polling the asynchronous BACKUP/RESTORE: 30 s x 960 = 8 hours.
+signoz_backup_poll_delay: 30
+signoz_backup_poll_retries: 960
+signoz_backup_sqlite_pod: signoz-0
+signoz_backup_sqlite_container: signoz
+signoz_backup_sqlite_dir: /var/lib/signoz
+signoz_backup_sqlite_file: signoz.db
+signoz_backup_local_dir: /root/signoz-backups
+# The node needs the sqlite3 client to check and compact the copy.
+signoz_backup_install_sqlite3: true
+# Restore check (playbooks/signoz_backup_restore_check.yml, staging only):
+# the backup to check, as printed by the backup run, and the small databases
+# restored from it under restore_check_* names, then dropped.
+signoz_backup_restore_url: ""
+# The sha256 the backup run printed; checked against the download when set.
+signoz_backup_restore_sqlite_sha256: ""
+signoz_backup_restore_databases:
+  - signoz_metadata
+  - signoz_analytics
+  - signoz_meter

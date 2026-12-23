@@ -1,0 +1,33 @@
+---
+# One chart guard case for verify.yml: seed the fake "helm3 list", run the
+# guard, and check that it stopped exactly when it should have.
+- name: Seed the deployed release
+  ansible.builtin.copy:
+    dest: /var/lib/fake-clickhouse/helm-list
+    content: "{{ guard_case.deployed }}\n"
+    mode: "0644"
+
+- name: Run the chart guard
+  block:
+    - name: Include the guard
+      ansible.builtin.include_role:
+        name: signoz_k8s
+        tasks_from: chart_guard
+      vars:
+        signoz_chart_version: "{{ guard_case.target }}"
+        signoz_chart_major_change_confirmed: "{{ guard_case.confirmed }}"
+
+    - name: Record that the guard allowed the run
+      ansible.builtin.set_fact:
+        guard_refused: false
+  rescue:
+    - name: Record that the guard refused the run
+      ansible.builtin.set_fact:
+        guard_refused: true
+        guard_message: "{{ ansible_failed_result.msg | default('') }}"
+
+- name: Assert the guard decided correctly
+  ansible.builtin.assert:
+    that:
+      - guard_refused == guard_case.refused
+      - not guard_refused or 'UPGRADE-0.156.md' in guard_message

@@ -11,9 +11,12 @@
       signoz_alert_rules_enabled needs signoz_api_key (from the vault) and
       signoz_alert_channels naming existing SigNoz notification channels.
 
+# /api/v2/notification_channels exists from v0.151 on; v0.156 closes the
+# legacy /api/v1/channels by default. Rules name a channel by its
+# displayName (what the UI shows), not by its DNS-style name.
 - name: SigNoz | List notification channels
   ansible.builtin.uri:
-    url: "{{ signoz_api_url }}/api/v1/channels"
+    url: "{{ signoz_api_url }}/api/v2/notification_channels?limit=200"
     headers:
       SigNoz-Api-Key: "{{ signoz_api_key }}"
     validate_certs: "{{ signoz_api_validate_certs }}"
@@ -23,14 +26,19 @@
   check_mode: false
   no_log: true
 
+# 200 is the API's page limit; a missed page could hide a channel.
 - name: SigNoz | Assert alert channels already exist
   ansible.builtin.assert:
     that:
+      - signoz_channels_response.json.data.channels | length == signoz_channels_response.json.data.total | int
       - signoz_missing_channels | length == 0
-    fail_msg: "SigNoz notification channels not found: {{ signoz_missing_channels | join(', ') }}"
+    fail_msg: >-
+      SigNoz notification channels not found: {{ signoz_missing_channels | join(', ') }}
+      (listed {{ signoz_channels_response.json.data.channels | length }} of
+      {{ signoz_channels_response.json.data.total }}).
   vars:
     signoz_missing_channels: >-
-      {{ signoz_alert_channels | difference(signoz_channels_response.json.data | map(attribute='name') | list) }}
+      {{ signoz_alert_channels | difference(signoz_channels_response.json.data.channels | map(attribute='displayName') | list) }}
 
 - name: SigNoz | List alert rules
   ansible.builtin.uri:

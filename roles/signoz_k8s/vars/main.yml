@@ -1,5 +1,29 @@
 #SPDX-License-Identifier: MIT-0
 ---
+# Chart 1.0.0 restructured its values (ClickHouse operator and ZooKeeper
+# moved to subcharts at the top level). The values template renders the
+# layout of whichever chart is pinned.
+signoz_chart_is_v1: "{{ signoz_chart_version | length > 0 and signoz_chart_version is version('1.0.0', '>=') }}"
+
+# Chart 1.x configures the system log tables only through these files. The
+# 0.151.0 chart generated the same files from clickhouseOperator.<key>.ttl;
+# the text below is that output, so the engine definitions ClickHouse sees
+# are unchanged and no table is renamed to <name>_N on restart.
+signoz_clickhouse_operator_system_log_files:
+  query_log: 01-clickhouse-03-query_log.xml
+  part_log: 01-clickhouse-04-part_log.xml
+  trace_log: 01-clickhouse-05-trace_log.xml
+  asynchronous_insert_log: 01-clickhouse-06-asynchronous_insert_log.xml
+  asynchronous_metric_log: 01-clickhouse-07-asynchronous_metric_log.xml
+  backup_log: 01-clickhouse-08-backup_log.xml
+  blob_storage_log: 01-clickhouse-09-blob_storage_log.xml
+  crash_log: 01-clickhouse-10-crash_log.xml
+  metric_log: 01-clickhouse-11-metric_log.xml
+  query_thread_log: 01-clickhouse-12-query_thread_log.xml
+  query_views_log: 01-clickhouse-13-query_views_log.xml
+  session_log: 01-clickhouse-14-session_log.xml
+  zookeeper_log: 01-clickhouse-15-zookeeper_log.xml
+  processors_profile_log: 01-clickhouse-16-processors_profile_log.xml
 # Retention in days for every managed system log table, after overrides.
 signoz_clickhouse_system_log_ttl_days: >-
   {{
@@ -96,3 +120,21 @@ signoz_chi_generation_argv:
   - "{{ signoz_clickhouse_chi_name }}"
   - -o
   - jsonpath={.metadata.generation}
+
+# clickhouse-client reading the query from stdin, so a query that carries
+# credentials never appears in a process list or in the task's argv.
+signoz_clickhouse_client_stdin_argv:
+  - "{{ signoz_microk8s_bin }}"
+  - kubectl
+  - --request-timeout=120s
+  - -n
+  - "{{ signoz_namespace }}"
+  - exec
+  - -i
+  - "{{ signoz_clickhouse_pod }}"
+  - -c
+  - clickhouse
+  - --
+  - clickhouse-client
+  - --connect_timeout=10
+  - --receive_timeout=120
