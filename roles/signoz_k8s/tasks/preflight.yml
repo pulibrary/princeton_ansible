@@ -373,15 +373,19 @@
   ansible.builtin.set_fact:
     signoz_pf_collectors: "{{ signoz_pf_pods | map(attribute='name') | select('match', signoz_collector_deployment ~ '-') | list }}"
 
+# The collector serves its metrics on localhost:8888 inside the pod, which the
+# API server's pod proxy cannot reach. port-forward connects from inside the
+# pod's network namespace. It only reads; the forward ends with the task.
 - name: Preflight | Read collector telemetry (first sample)
-  ansible.builtin.command:
-    argv:
-      - "{{ signoz_microk8s_bin }}"
-      - kubectl
-      - --request-timeout=30s
-      - get
-      - --raw
-      - "/api/v1/namespaces/{{ signoz_namespace }}/pods/{{ item }}:8888/proxy/metrics"
+  ansible.builtin.shell: >-
+    set -o pipefail;
+    port=$((20000 + RANDOM % 10000));
+    {{ signoz_microk8s_bin }} kubectl -n {{ signoz_namespace }} port-forward pod/{{ item }} "$port:8888" >/dev/null 2>&1 &
+    pf=$!; trap 'kill $pf 2>/dev/null' EXIT;
+    for i in $(seq 1 30); do curl -fsS --max-time 20 "http://127.0.0.1:$port/metrics" && exit 0; sleep 1; done;
+    exit 1
+  args:
+    executable: /bin/bash
   register: signoz_pf_col1
   changed_when: false
   check_mode: false
@@ -393,15 +397,19 @@
     timeout: "{{ signoz_preflight_collector_sample_seconds }}"
   check_mode: false
 
+# The collector serves its metrics on localhost:8888 inside the pod, which the
+# API server's pod proxy cannot reach. port-forward connects from inside the
+# pod's network namespace. It only reads; the forward ends with the task.
 - name: Preflight | Read collector telemetry (second sample)
-  ansible.builtin.command:
-    argv:
-      - "{{ signoz_microk8s_bin }}"
-      - kubectl
-      - --request-timeout=30s
-      - get
-      - --raw
-      - "/api/v1/namespaces/{{ signoz_namespace }}/pods/{{ item }}:8888/proxy/metrics"
+  ansible.builtin.shell: >-
+    set -o pipefail;
+    port=$((20000 + RANDOM % 10000));
+    {{ signoz_microk8s_bin }} kubectl -n {{ signoz_namespace }} port-forward pod/{{ item }} "$port:8888" >/dev/null 2>&1 &
+    pf=$!; trap 'kill $pf 2>/dev/null' EXIT;
+    for i in $(seq 1 30); do curl -fsS --max-time 20 "http://127.0.0.1:$port/metrics" && exit 0; sleep 1; done;
+    exit 1
+  args:
+    executable: /bin/bash
   register: signoz_pf_col2
   changed_when: false
   check_mode: false
