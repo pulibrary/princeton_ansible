@@ -5,6 +5,18 @@
 # that line in either direction stops unless the operator confirmed it for
 # this run; going back is a manual procedure, never a role run
 # (UPGRADE-0.156.md).
+# Chart 1.x puts clickhouse.image.tag into the app.kubernetes.io/version label.
+# A digest there fails the pre-upgrade hooks with "metadata.labels: Invalid
+# value", so stop before Helm runs.
+- name: SigNoz | Refuse a digest in the ClickHouse image tag
+  ansible.builtin.assert:
+    that:
+      - "'@' not in signoz_clickhouse_image_tag"
+    fail_msg: >-
+      signoz_clickhouse_image_tag must be a plain tag such as 25.12.5: the chart
+      copies it into a Kubernetes label, which cannot hold a digest.
+    quiet: true
+
 - name: SigNoz | Read the deployed chart version
   ansible.builtin.command:
     argv:

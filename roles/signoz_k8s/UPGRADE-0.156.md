@@ -87,7 +87,10 @@ appVersion v0.156.0), each chart's `values.yaml`, the charts'
     `config.d` defines those three tables.
   - `hooks.uninstall.enabled: false` and `helm.sh/resource-policy: keep` on
     the CHI, so `helm uninstall` cannot delete ClickHouse.
-  - Image tags with digests, from `signoz_*_image_tag`.
+  - Image tags from `signoz_*_image_tag`: SigNoz, the collector and
+    ZooKeeper with digests; ClickHouse by tag only, because chart 1.x
+    copies `clickhouse.image.tag` into the `app.kubernetes.io/version`
+    label, which cannot hold `@sha256:...` (the role refuses it).
 - `tasks/chart_guard.yml` refuses to cross chart 1.0.0 without confirmation,
   and refuses to go back below it at all.
 - `tasks/alerts.yml` lists channels from `GET /api/v2/notification_channels`
@@ -111,8 +114,7 @@ Rendered with `helm template`, 0.151.0 → 1.0.0 → 1.1.2 for staging values
   - the collector's pipelines, `memory_limiter` and telemetry readers.
 - **No** PersistentVolumeClaim, PersistentVolume or StorageClass is rendered.
 - **Changes, all expected:**
-  - The ClickHouse image string changes (`docker.io/` prefix dropped, digest
-    added), so **ClickHouse restarts**, and the role then restarts the
+  - The ClickHouse image string changes (`docker.io/` prefix dropped), so **ClickHouse restarts**, and the role then restarts the
     collector.
   - The ZooKeeper image gets a digest, a rolling restart of one member at a
     time.
@@ -296,7 +298,7 @@ ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=staging -e signoz
 ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=production -e signoz_chart_version=1.1.2 \
   -e signoz_image_tag=v0.156.0@sha256:4bcaf7af38b3c33b315bc88917988f90b2601f8e49ef1ff8e541f5f1ffc73fb9 \
   -e signoz_otel_collector_image_tag=v0.166.0@sha256:304876ba20a1da1f018bc63a0404fc51a4281159585fd1d557ed7de2affffac2 \
-  -e signoz_clickhouse_image_tag=25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a \
+  -e signoz_clickhouse_image_tag=25.12.5 \
   -e signoz_zookeeper_image_tag=3.7.1@sha256:fcc4a3288154ccaa3bdb5ae6dc10180c084d29a8a6a26b62ac8e30a8940dc2e6
 ```
 
@@ -354,7 +356,7 @@ ansible-playbook playbooks/signoz.yml -e runtime_env=staging --check --diff \
   -e signoz_chart_version=1.0.0 -e signoz_chart_major_change_confirmed=true \
   -e signoz_image_tag=v0.152.0@sha256:27ed50b3a022f72646675082c65b3011a00df28568488faada71a664651e5387 \
   -e signoz_otel_collector_image_tag=v0.144.19@sha256:0d1fbafa9ee8aecc9fead3d577362d04a771158f3622d0e3fcde792017f5faae \
-  -e signoz_clickhouse_image_tag=25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a \
+  -e signoz_clickhouse_image_tag=25.12.5 \
   -e signoz_zookeeper_image_tag=3.7.1@sha256:fcc4a3288154ccaa3bdb5ae6dc10180c084d29a8a6a26b62ac8e30a8940dc2e6
 # 3. The run itself: same command without --check --diff.
 ```
@@ -373,7 +375,7 @@ v0.152.0, and the collector failure counters stay flat for 2 hours
 ansible-playbook playbooks/signoz.yml -e runtime_env=staging --check --diff -e signoz_chart_version=1.1.2 \
   -e signoz_image_tag=v0.156.0@sha256:4bcaf7af38b3c33b315bc88917988f90b2601f8e49ef1ff8e541f5f1ffc73fb9 \
   -e signoz_otel_collector_image_tag=v0.166.0@sha256:304876ba20a1da1f018bc63a0404fc51a4281159585fd1d557ed7de2affffac2 \
-  -e signoz_clickhouse_image_tag=25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a \
+  -e signoz_clickhouse_image_tag=25.12.5 \
   -e signoz_zookeeper_image_tag=3.7.1@sha256:fcc4a3288154ccaa3bdb5ae6dc10180c084d29a8a6a26b62ac8e30a8940dc2e6
 # The run itself: same command without --check --diff.
 ```
@@ -393,7 +395,7 @@ staging preflight with the same 1.1.2 pins (so it renders the deployed chart):
 ansible-playbook playbooks/signoz_preflight.yml -e runtime_env=staging -e signoz_chart_version=1.1.2 \
   -e signoz_image_tag=v0.156.0@sha256:4bcaf7af38b3c33b315bc88917988f90b2601f8e49ef1ff8e541f5f1ffc73fb9 \
   -e signoz_otel_collector_image_tag=v0.166.0@sha256:304876ba20a1da1f018bc63a0404fc51a4281159585fd1d557ed7de2affffac2 \
-  -e signoz_clickhouse_image_tag=25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a \
+  -e signoz_clickhouse_image_tag=25.12.5 \
   -e signoz_zookeeper_image_tag=3.7.1@sha256:fcc4a3288154ccaa3bdb5ae6dc10180c084d29a8a6a26b62ac8e30a8940dc2e6
 ```
 
