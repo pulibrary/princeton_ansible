@@ -1,0 +1,23 @@
+---
+# Refuse to configure Figgy production with a staging database host.
+# Other apps have been pointed at staging by a variable defined only in their
+# staging group_vars and picked up by a production run. This stops the run
+# before anything is changed if any database host Figgy production uses names
+# a staging server.
+- name: Figgy production | read the database hosts this run would configure
+  ansible.builtin.set_fact:
+    figgy_guard_db_hosts:
+      postgres_host: "{{ postgres_host }}"
+      project_db_host: "{{ project_db_host | default(postgres_host) }}"
+      FIGGY_DB_HOST: "{{ rails_app_vars | selectattr('name', 'equalto', 'FIGGY_DB_HOST') | map(attribute='value') | first | default('') }}"
+
+- name: Figgy production | refuse a staging database host
+  ansible.builtin.assert:
+    that:
+      - figgy_guard_db_hosts.FIGGY_DB_HOST | length > 0
+      - figgy_guard_db_hosts.values() | select('search', 'staging') | list | length == 0
+    fail_msg: >-
+      Figgy production would be configured with a staging database
+      ({{ figgy_guard_db_hosts }}). Nothing was changed. Check
+      group_vars/figgy/production.yml and anything that sets these variables.
+    quiet: true
