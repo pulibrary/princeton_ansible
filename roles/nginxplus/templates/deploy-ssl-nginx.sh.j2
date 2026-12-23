@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-: "${LEGO_CERT_DOMAIN:?missing}"
-: "${LEGO_CERT_PATH:?missing}"
-: "${LEGO_CERT_KEY_PATH:?missing}"
-
-LEGO_CERT_ISSUER_PATH="${LEGO_CERT_PATH%.crt}.issuer.crt"
+# lego v5 hook environment (LEGO_CERT_* became LEGO_HOOK_* in v5)
+: "${LEGO_HOOK_CERT_NAME:?missing}"
+: "${LEGO_HOOK_CERT_PATH:?missing}"
+: "${LEGO_HOOK_CERT_KEY_PATH:?missing}"
+: "${LEGO_HOOK_ISSUER_CERT_PATH:?missing}"
 
 log() { logger -p daemon.notice -t lego-deploy -- "$*"; }
 warn(){ logger -p daemon.warning -t lego-deploy -- "$*"; }
 
-case "$LEGO_CERT_DOMAIN" in
+case "$LEGO_HOOK_CERT_NAME" in
 {% for s in sites %}
   {{ s.domain }}|*.{{ s.domain }})
     CERT_DST="{{ s.cert_dst }}"
@@ -18,14 +18,14 @@ case "$LEGO_CERT_DOMAIN" in
     ;;
 {% endfor %}
   *)
-    warn "Unknown domain ${LEGO_CERT_DOMAIN}; skipping."
+    warn "Unknown domain ${LEGO_HOOK_CERT_NAME}; skipping."
     exit 0
     ;;
 esac
 
-cat "$LEGO_CERT_PATH" "$LEGO_CERT_ISSUER_PATH" >"$CERT_DST"
-install -m 0640 -o root -g root "$LEGO_CERT_KEY_PATH" "$KEY_DST"
-log "Installed cert for ${LEGO_CERT_DOMAIN} -> ${CERT_DST}; key -> ${KEY_DST}"
+cat "$LEGO_HOOK_CERT_PATH" "$LEGO_HOOK_ISSUER_CERT_PATH" >"$CERT_DST"
+install -m 0640 -o root -g root "$LEGO_HOOK_CERT_KEY_PATH" "$KEY_DST"
+log "Installed cert for ${LEGO_HOOK_CERT_NAME} -> ${CERT_DST}; key -> ${KEY_DST}"
 
 missing=0
 MISSING_LIST=()
@@ -41,7 +41,7 @@ if [ "$missing" -eq 0 ]; then
   rm -f "$STATE_DIR"/nginx-reload-deferred* || true
   if nginx -t; then
     systemctl reload nginx
-    log "nginx reloaded successfully after ${LEGO_CERT_DOMAIN} deploy."
+    log "nginx reloaded successfully after ${LEGO_HOOK_CERT_NAME} deploy."
   else
     warn "nginx -t failed; skipping reload (lego success not blocked)."
   fi
