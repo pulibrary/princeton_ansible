@@ -9,13 +9,15 @@ repository upgrades production on its own: production stays pinned to chart
 chart 1.0.0 without `-e signoz_chart_major_change_confirmed=true`
 (`tasks/chart_guard.yml`).
 
-**Status on 2026-12-21: production is NO-GO.** The ClickHouse filesystem on
-k8s-prod4 is now 2.0 TiB with 52% used (996 GiB free), so disk is no longer
-obviously short. Two things still block it:
+**Status on 2026-12-23.** Staging is on chart 1.1.2 (Phases E and F done;
+the ClickHouse PVC was kept at 450Gi). The ClickHouse filesystem on
+k8s-prod4 is 2.0 TiB with 52% used. Production waits only on:
 
-- the JSON log body growth is unknown until staging measures it (Phase F);
-- no ClickHouse or SigNoz SQLite backup exists, and nothing in this
-  repository makes one (Phase B).
+- the JSON log body ratio from a complete UTC day of staging dual ingestion
+  (Phase F; about 1.3x from the first hours);
+- the production preflight against 1.1.2 ending in GO. Backups are not
+  required there (`signoz_preflight_require_backups: false`); the backup and
+  restore-check playbooks were proven on staging and stay available.
 
 ## Version matrix
 
@@ -292,7 +294,10 @@ a schedule: production is about 1.1 TiB per full backup.
    from: the three `preflight_args` from step 1 plus
    `-e signoz_preflight_backup_restore_verified=true`.
 
-Done when: the preflight's backup checks pass.
+Done when: the preflight's backup checks pass, or the environment sets
+`signoz_preflight_require_backups: false` (production does: losing its
+SigNoz data is accepted). Then a failed upgrade is recovered by reinstalling
+SigNoz, not by restoring.
 
 ### Phase C: capacity baseline
 

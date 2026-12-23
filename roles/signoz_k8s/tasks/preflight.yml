@@ -311,7 +311,7 @@
       {{ signoz_pf_failures
          + (['no ClickHouse BACKUP_CREATED in system.backup_log within ' ~ signoz_preflight_backup_max_age_hours ~ ' h'
              ~ (' matching ' ~ signoz_preflight_clickhouse_backup_match if signoz_preflight_clickhouse_backup_match | length > 0 else '')]
-            if named | length == 0 else []) }}
+            if named | length == 0 and signoz_preflight_require_backups | bool else []) }}
 
 - name: Preflight | Stat the SigNoz SQLite backup
   ansible.builtin.stat:
@@ -322,6 +322,7 @@
   when: signoz_preflight_sqlite_backup_path | length > 0
 
 - name: Preflight | Evaluate the SigNoz SQLite backup and restore test
+  when: signoz_preflight_require_backups | bool
   vars:
     st: "{{ signoz_pf_sqlite_backup.stat | default({}) }}"
     age_hours: "{{ ((now(utc=true).timestamp() - (st.mtime | default(0) | float)) / 3600) | round(1) }}"
@@ -639,6 +640,7 @@
       usage_now: "{{ signoz_pf_usage_by_pod }}"
       freshness_seconds: "{{ signoz_pf_freshness }}"
       backup: "{{ signoz_pf_backup }}"
+      backups_required: "{{ signoz_preflight_require_backups | bool }}"
       render: "{{ signoz_pf_render }}"
       unknown: "{{ signoz_pf_unknown }}"
       failures: "{{ signoz_pf_failures }}"
