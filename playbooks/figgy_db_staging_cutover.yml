@@ -45,7 +45,7 @@
     figgy_pg_unit: "postgresql@{{ figgy_pg_version }}-main"
     figgy_pg_start_conf: "/etc/postgresql/{{ figgy_pg_version }}/main/start.conf"
     # application_name each standby streams as; the bootstrap playbook's
-    # standby_application_name (see the runbook).
+    # standby_application_name.
     figgy_new_primary_app_name: figgy_db_staging3
     figgy_new_standby_app_name: figgy_db_staging4
     # How far behind staging3 may be before the old primary is stopped.
@@ -69,8 +69,8 @@
           - figgy_pgcat_vars.pgcat_figgy_staging_primary == figgy_new_primary
           - figgy_app_vars.postgres_host == figgy_new_primary
         fail_msg: >-
-          Commit the cutover change first (runbook, "Prepare the cutover
-          commit"): pgcat_figgy_staging_primary in group_vars/nomad_pgcat/
+          Commit the cutover change first:
+          pgcat_figgy_staging_primary in group_vars/nomad_pgcat/
           staging.yml is {{ figgy_pgcat_vars.pgcat_figgy_staging_primary }} and
           postgres_host in group_vars/figgy/staging.yml is
           {{ figgy_app_vars.postgres_host }}; both must be {{ figgy_new_primary }}.
@@ -149,8 +149,8 @@
       ansible.builtin.fail:
         msg: >-
           The hosts are in no state the cutover expects (for example two
-          primaries, or a standby that is down). Nothing was changed. Compare
-          with the runbook's verification queries before doing anything.
+          primaries, or a standby that is down). Nothing was changed. Check
+          each host by hand before doing anything.
       when: figgy_cutover_phase == 'unexpected'
 
     - name: Check replication and versions before anything is stopped
@@ -393,5 +393,5 @@
           Cutover done: {{ figgy_new_primary }} is the figgy staging primary,
           {{ figgy_new_standby }} streams from it, PgCat points at it, and the
           VMware hosts are stopped and disabled (not deleted). Merge the
-          cutover commit now and run the runbook's verification. Rename is a
-          follow-up PR (runbook, "Rename").
+          cutover commit now and run the smoke test. Renaming the hosts is a
+          follow-up PR.
