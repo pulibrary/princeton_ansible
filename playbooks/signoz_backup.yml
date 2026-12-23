@@ -1,0 +1,22 @@
+---
+# On-demand SigNoz backup: ClickHouse BACKUP to GCS and a checked copy of the
+# SigNoz SQLite database (roles/signoz_k8s/tasks/backup.yml). Writes only to
+# gs://pul-lib-backup/signoz/<env>/<timestamp>/ and /root/signoz-backups on
+# the primary node. Its Report prints the preflight arguments and the restore
+# check command.
+#
+#   ansible-playbook playbooks/signoz_backup.yml -e runtime_env=staging
+#   ansible-playbook playbooks/signoz_backup.yml -e runtime_env=production
+- name: SigNoz backup
+  hosts: k8s_microk8s_primary_{{ runtime_env | default('staging') }}
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../group_vars/signoz/{{ runtime_env | default('staging') }}.yml
+    - ../group_vars/signoz/vault.yml
+  tasks:
+    - name: Back up ClickHouse and the SigNoz SQLite database
+      ansible.builtin.include_role:
+        name: signoz_k8s
+        tasks_from: backup

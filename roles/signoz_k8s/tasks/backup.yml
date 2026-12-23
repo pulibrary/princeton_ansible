@@ -1,0 +1,220 @@
+---
+# On-demand SigNoz backup (playbooks/signoz_backup.yml). One run takes:
+# - a native ClickHouse BACKUP of every signoz_* database to
+#   <endpoint>/<bucket>/<prefix>/<timestamp>/clickhouse/ (GCS through its S3
+#   API, HMAC key from the vault). It lands in system.backup_log, which the
+#   preflight reads.
+# - a consistent copy of the SigNoz SQLite database: the file and its WAL are
+#   copied out of the pod together, checked with PRAGMA integrity_check, and
+#   compacted with VACUUM INTO into one file on the primary node, which is
+#   then uploaded to <timestamp>/sqlite/.
+# It reads from SigNoz and writes only to the bucket and to
+# signoz_backup_local_dir. Queries that carry the HMAC key go to
+# clickhouse-client on stdin, never in argv.
+- name: Backup | Assert the backup settings
+  ansible.builtin.assert:
+    that:
+      - signoz_backup_hmac_id | length > 0
+      - signoz_backup_hmac_secret | length > 0
+      - signoz_backup_bucket | length > 0
+      - signoz_backup_prefix | length > 0
+    fail_msg: >-
+      signoz_backup_hmac_id and signoz_backup_hmac_secret come from
+      vault_signoz_backup_hmac_id / vault_signoz_backup_hmac_secret in
+      group_vars/signoz/vault.yml.
+    quiet: true
+
+- name: Backup | Name this backup
+  ansible.builtin.set_fact:
+    signoz_bk_ts: "{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}"
+
+- name: Backup | Set the backup location
+  ansible.builtin.set_fact:
+    signoz_bk_base: "{{ signoz_backup_endpoint }}/{{ signoz_backup_bucket }}/{{ signoz_backup_prefix }}/{{ signoz_bk_ts }}"
+    signoz_bk_sqlite_name: "signoz-{{ signoz_bk_ts }}.db"
+
+# ---- ClickHouse --------------------------------------------------------------
+
+- name: Backup | List the SigNoz databases
+  ansible.builtin.command:
+    argv: "{{ signoz_clickhouse_client_argv + ['--query', \"SELECT name FROM system.databases WHERE startsWith(name, 'signoz_') ORDER BY name FORMAT JSON\"] }}"
+  register: signoz_bk_dbs
+  changed_when: false
+  check_mode: false
+  when: signoz_backup_clickhouse_databases | length == 0
+
+- name: Backup | Choose the databases to back up
+  ansible.builtin.set_fact:
+    signoz_bk_databases: >-
+      {{ signoz_backup_clickhouse_databases
+         if signoz_backup_clickhouse_databases | length > 0
+         else (signoz_bk_dbs.stdout | from_json).data | map(attribute='name') | list }}
+
+- name: Backup | Assert there is something to back up
+  ansible.builtin.assert:
+    that:
+      - signoz_bk_databases | length > 0
+    fail_msg: No signoz_* database found in ClickHouse.
+    quiet: true
+
+- name: Backup | Start the ClickHouse backup
+  ansible.builtin.command:
+    argv: "{{ signoz_clickhouse_client_stdin_argv }}"
+    stdin: >-
+      BACKUP {{ signoz_bk_databases | map('regex_replace', '^', 'DATABASE ') | join(', ') }}
+      TO S3('{{ signoz_bk_base }}/clickhouse/', '{{ signoz_backup_hmac_id }}', '{{ signoz_backup_hmac_secret }}')
+      ASYNC
+  register: signoz_bk_start
+  changed_when: true
+  no_log: true
+
+- name: Backup | Read the backup id
+  ansible.builtin.set_fact:
+    signoz_bk_id: "{{ (signoz_bk_start.stdout | trim).split('\t') | first }}"
+
+- name: Backup | Wait for the ClickHouse backup
+  ansible.builtin.command:
+    argv: >-
+      {{ signoz_clickhouse_client_argv + ['--output_format_json_quote_64bit_integers=0', '--query',
+         "SELECT status, error, num_files, total_size FROM system.backups WHERE id = '" ~ signoz_bk_id ~ "' FORMAT JSON"] }}
+  register: signoz_bk_poll
+  changed_when: false
+  check_mode: false
+  until: >-
+    signoz_bk_poll.rc == 0
+    and (signoz_bk_poll.stdout | from_json).data | length > 0
+    and (signoz_bk_poll.stdout | from_json).data[0].status != 'CREATING_BACKUP'
+  retries: "{{ signoz_backup_poll_retries }}"
+  delay: "{{ signoz_backup_poll_delay }}"
+
+- name: Backup | Read the backup result
+  ansible.builtin.set_fact:
+    signoz_bk_result: "{{ (signoz_bk_poll.stdout | from_json).data[0] }}"
+
+- name: Backup | Assert the ClickHouse backup was created
+  ansible.builtin.assert:
+    that:
+      - signoz_bk_result.status == 'BACKUP_CREATED'
+    fail_msg: "ClickHouse backup {{ signoz_bk_id }} ended {{ signoz_bk_result.status }}: {{ signoz_bk_result.error }}"
+    quiet: true
+
+# ClickHouse hides S3 credentials in system.backups and system.backup_log.
+# Prove it here, because the preflight prints the backup name.
+- name: Backup | Read the recorded backup name
+  ansible.builtin.command:
+    argv: "{{ signoz_clickhouse_client_argv + ['--query', \"SELECT name FROM system.backups WHERE id = '\" ~ signoz_bk_id ~ \"'\"] }}"
+  register: signoz_bk_name
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Backup | Assert the HMAC secret is not recorded in ClickHouse
+  ansible.builtin.assert:
+    that:
+      - signoz_backup_hmac_secret not in signoz_bk_name.stdout
+    fail_msg: >-
+      The HMAC secret appears in system.backups. Rotate the key
+      (gcloud storage hmac update --deactivate) before anything else.
+    quiet: true
+  no_log: true
+
+# ---- SigNoz SQLite -----------------------------------------------------------
+
+- name: Backup | Install the sqlite3 client
+  when: signoz_backup_install_sqlite3 | bool
+  ansible.builtin.apt:
+    name: sqlite3
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+
+- name: Backup | Create the local backup directory
+  ansible.builtin.file:
+    path: "{{ signoz_backup_local_dir }}/tmp-{{ signoz_bk_ts }}"
+    state: directory
+    mode: "0700"
+
+# The database and its WAL are copied in one tar stream so they match.
+- name: Backup | Copy the SQLite database and its WAL out of the pod
+  ansible.builtin.shell: >-
+    set -o pipefail;
+    {{ signoz_microk8s_bin }} kubectl -n {{ signoz_namespace }} exec {{ signoz_backup_sqlite_pod }} -c {{ signoz_backup_sqlite_container }} --
+    sh -c 'cd {{ signoz_backup_sqlite_dir }} && tar -cf - {{ signoz_backup_sqlite_file }}
+    $(ls {{ signoz_backup_sqlite_file }}-wal {{ signoz_backup_sqlite_file }}-shm 2>/dev/null)'
+    | tar -xf - -C {{ signoz_backup_local_dir }}/tmp-{{ signoz_bk_ts }}
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Backup | Check the copied SQLite database
+  ansible.builtin.command:
+    argv:
+      - sqlite3
+      - "{{ signoz_backup_local_dir }}/tmp-{{ signoz_bk_ts }}/{{ signoz_backup_sqlite_file }}"
+      - PRAGMA integrity_check;
+  register: signoz_bk_sqlite_check
+  changed_when: false
+  failed_when: signoz_bk_sqlite_check.rc != 0 or signoz_bk_sqlite_check.stdout | trim != 'ok'
+
+- name: Backup | Write the SQLite backup as one file
+  ansible.builtin.command:
+    argv:
+      - sqlite3
+      - "{{ signoz_backup_local_dir }}/tmp-{{ signoz_bk_ts }}/{{ signoz_backup_sqlite_file }}"
+      - "VACUUM INTO '{{ signoz_backup_local_dir }}/{{ signoz_bk_sqlite_name }}'"
+    creates: "{{ signoz_backup_local_dir }}/{{ signoz_bk_sqlite_name }}"
+
+- name: Backup | Remove the working copy
+  ansible.builtin.file:
+    path: "{{ signoz_backup_local_dir }}/tmp-{{ signoz_bk_ts }}"
+    state: absent
+
+- name: Backup | Restrict the SQLite backup
+  ansible.builtin.file:
+    path: "{{ signoz_backup_local_dir }}/{{ signoz_bk_sqlite_name }}"
+    mode: "0600"
+
+- name: Backup | Checksum the SQLite backup
+  ansible.builtin.stat:
+    path: "{{ signoz_backup_local_dir }}/{{ signoz_bk_sqlite_name }}"
+    checksum_algorithm: sha256
+  register: signoz_bk_sqlite_stat
+
+# curl signs the upload with the HMAC key (SigV4); the key goes in the config
+# on stdin, not in argv.
+- name: Backup | Upload the SQLite backup
+  ansible.builtin.command:
+    argv: [curl, --config, "-"]
+    stdin: |
+      url = "{{ signoz_bk_base }}/sqlite/{{ signoz_bk_sqlite_name }}"
+      upload-file = "{{ signoz_backup_local_dir }}/{{ signoz_bk_sqlite_name }}"
+      aws-sigv4 = "aws:amz:auto:s3"
+      user = "{{ signoz_backup_hmac_id }}:{{ signoz_backup_hmac_secret }}"
+      fail
+      silent
+      show-error
+  changed_when: true
+  no_log: true
+
+- name: Backup | Report
+  ansible.builtin.debug:
+    msg:
+      location: "{{ signoz_bk_base }}"
+      clickhouse:
+        id: "{{ signoz_bk_id }}"
+        databases: "{{ signoz_bk_databases }}"
+        status: "{{ signoz_bk_result.status }}"
+        files: "{{ signoz_bk_result.num_files }}"
+        bytes: "{{ signoz_bk_result.total_size }}"
+      sqlite:
+        path: "{{ signoz_backup_local_dir }}/{{ signoz_bk_sqlite_name }}"
+        sha256: "{{ signoz_bk_sqlite_stat.stat.checksum }}"
+        uploaded_to: "{{ signoz_bk_base }}/sqlite/{{ signoz_bk_sqlite_name }}"
+      preflight_args: >-
+        -e signoz_preflight_clickhouse_backup_match={{ signoz_backup_prefix }}/{{ signoz_bk_ts }}
+        -e signoz_preflight_sqlite_backup_path={{ signoz_backup_local_dir }}/{{ signoz_bk_sqlite_name }}
+        -e signoz_preflight_sqlite_backup_sha256={{ signoz_bk_sqlite_stat.stat.checksum }}
+      restore_check: >-
+        ansible-playbook playbooks/signoz_backup_restore_check.yml
+        -e signoz_backup_restore_url={{ signoz_bk_base }}
+        -e signoz_backup_restore_sqlite_sha256={{ signoz_bk_sqlite_stat.stat.checksum }}

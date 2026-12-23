@@ -338,3 +338,38 @@ signoz_preflight_clickhouse_queries:
   clickhouse_resources: >-
     SELECT metric, value FROM system.asynchronous_metrics
     WHERE metric IN ('MemoryResident', 'CGroupMemoryTotal', 'CGroupMemoryUsed', 'CGroupMaxCPU', 'OSMemoryTotal', 'LoadAverage1', 'LoadAverage15')
+
+# ---- On-demand backups (playbooks/signoz_backup.yml) -------------------------
+# Nothing here runs from the main playbook. A run takes one ClickHouse BACKUP
+# to GCS through its S3 API and one consistent copy of the SigNoz SQLite
+# database, kept on the primary node and uploaded next to the ClickHouse
+# backup. The bucket's lifecycle deletes objects 90 days after upload (plus 30
+# days as noncurrent versions), so a backup lasts about 120 days.
+signoz_backup_env: "{{ runtime_env | default('staging') }}"
+signoz_backup_endpoint: https://storage.googleapis.com
+signoz_backup_bucket: pul-lib-backup
+signoz_backup_prefix: "signoz/{{ signoz_backup_env }}"
+signoz_backup_hmac_id: "{{ vault_signoz_backup_hmac_id | default('') }}"
+signoz_backup_hmac_secret: "{{ vault_signoz_backup_hmac_secret | default('') }}"
+# Empty: every database named signoz_*.
+signoz_backup_clickhouse_databases: []
+# Polling the asynchronous BACKUP/RESTORE: 30 s x 960 = 8 hours.
+signoz_backup_poll_delay: 30
+signoz_backup_poll_retries: 960
+signoz_backup_sqlite_pod: signoz-0
+signoz_backup_sqlite_container: signoz
+signoz_backup_sqlite_dir: /var/lib/signoz
+signoz_backup_sqlite_file: signoz.db
+signoz_backup_local_dir: /root/signoz-backups
+# The node needs the sqlite3 client to check and compact the copy.
+signoz_backup_install_sqlite3: true
+# Restore check (playbooks/signoz_backup_restore_check.yml, staging only):
+# the backup to check, as printed by the backup run, and the small databases
+# restored from it under restore_check_* names, then dropped.
+signoz_backup_restore_url: ""
+# The sha256 the backup run printed; checked against the download when set.
+signoz_backup_restore_sqlite_sha256: ""
+signoz_backup_restore_databases:
+  - signoz_metadata
+  - signoz_analytics
+  - signoz_meter

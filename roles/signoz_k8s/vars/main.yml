@@ -120,3 +120,21 @@ signoz_chi_generation_argv:
   - "{{ signoz_clickhouse_chi_name }}"
   - -o
   - jsonpath={.metadata.generation}
+
+# clickhouse-client reading the query from stdin, so a query that carries
+# credentials never appears in a process list or in the task's argv.
+signoz_clickhouse_client_stdin_argv:
+  - "{{ signoz_microk8s_bin }}"
+  - kubectl
+  - --request-timeout=120s
+  - -n
+  - "{{ signoz_namespace }}"
+  - exec
+  - -i
+  - "{{ signoz_clickhouse_pod }}"
+  - -c
+  - clickhouse
+  - --
+  - clickhouse-client
+  - --connect_timeout=10
+  - --receive_timeout=120

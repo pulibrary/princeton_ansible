@@ -243,51 +243,56 @@ this repository calls the SigNoz API, and record it.
 
 ### Phase B: backup and restore verification
 
-Nothing in this repository backs up SigNoz today. Both are needed before
-staging is upgraded (to rehearse the restore) and before production.
+Both are needed before production is upgraded. Backups go to
+`gs://pul-lib-backup/signoz/<env>/<timestamp>/` with the HMAC key of the
+`signoz-backup` service account (`vault_signoz_backup_hmac_id`,
+`vault_signoz_backup_hmac_secret`), which can write only under `signoz/`.
+The bucket deletes objects 90 days after upload and keeps deleted versions
+30 more days, so a backup lasts about 120 days. Take one when needed, not on
+a schedule: production is about 1.1 TiB per full backup.
 
-1. **ClickHouse.** Use native `BACKUP` to object storage, so it appears in
-   `system.backup_log`, which the preflight reads. The ClickHouse disk cannot
-   hold a copy of itself. Example with GCS's S3 API and an HMAC key; the key
-   must not be pasted on a shared terminal:
-
-   ```sql
-   BACKUP DATABASE signoz_traces, DATABASE signoz_logs, DATABASE signoz_metrics,
-          DATABASE signoz_meter, DATABASE signoz_metadata, DATABASE signoz_analytics
-   TO S3('https://storage.googleapis.com/<bucket>/signoz/<env>/<date>', '<hmac_key>', '<hmac_secret>')
-   SETTINGS async = true;
-   SELECT id, name, status, error, total_size FROM system.backups ORDER BY start_time DESC LIMIT 1;
-   ```
-
-   It reads about 1.1 TiB in production. Measure the throughput on staging
-   first and schedule production around it.
-2. **SigNoz SQLite** (dashboards, alert rules, channels, saved views, users).
-   Copy the database and its WAL file, if there is one, then check the copy:
+1. **Take the backup** (`tasks/backup.yml`):
 
    ```bash
-   D=/root/signoz-backups; mkdir -p $D; T=$(date +%F-%H%M)
-   microk8s kubectl -n platform exec signoz-0 -- ls -la /var/lib/signoz/
-   microk8s kubectl -n platform exec signoz-0 -- cat /var/lib/signoz/signoz.db > $D/signoz.db.$T
-   microk8s kubectl -n platform exec signoz-0 -- sh -c 'test -f /var/lib/signoz/signoz.db-wal && cat /var/lib/signoz/signoz.db-wal' > $D/signoz.db-wal.$T || true
-   sha256sum $D/signoz.db.$T
-   # on a workstation with sqlite3, against a copy:
-   sqlite3 signoz.db.copy 'PRAGMA integrity_check;' '.tables'
+   ansible-playbook playbooks/signoz_backup.yml -e runtime_env=staging      # first: measures throughput
+   ansible-playbook playbooks/signoz_backup.yml -e runtime_env=production   # within 24 h of the go/no-go
    ```
 
-3. **Restore test (both).**
-   - ClickHouse: on staging, `RESTORE` the smaller databases
-     (`signoz_metadata`, `signoz_analytics`, `signoz_meter`) under new names
-     (`RESTORE DATABASE signoz_metadata AS restore_check_metadata FROM S3(...)`)
-     and compare `count()` with the source. Then drop only the
-     `restore_check_*` databases.
-   - SQLite: `PRAGMA integrity_check` returns `ok`, and the dashboard and
-     rule rows match the UI.
-   - Record both results. Only then pass
-     `-e signoz_preflight_backup_restore_verified=true`.
+   - ClickHouse: native `BACKUP` of every `signoz_*` database to
+     `<timestamp>/clickhouse/`, asynchronous, polled for up to 8 hours. The
+     query reaches `clickhouse-client` on stdin, so the key is in no argv;
+     the run then checks that `system.backups` does not show the secret.
+   - SQLite: `signoz.db` and its WAL are copied out of `signoz-0` in one tar
+     stream, checked with `PRAGMA integrity_check`, compacted with
+     `VACUUM INTO` into `/root/signoz-backups/signoz-<timestamp>.db` (mode
+     0600) and uploaded to `<timestamp>/sqlite/`. Installs the `sqlite3`
+     client on the primary node.
+   - The `Report` prints the backup location, the three preflight arguments
+     and the restore-check command.
 
-Done when: the preflight's backup checks pass with
-`signoz_preflight_clickhouse_backup_match`, `signoz_preflight_sqlite_backup_path`
-and `signoz_preflight_sqlite_backup_sha256` set.
+2. **Check the restore, on staging** (`tasks/backup_restore_check.yml`),
+   with the command the backup run printed:
+
+   ```bash
+   ansible-playbook playbooks/signoz_backup_restore_check.yml \
+     -e signoz_backup_restore_url=https://storage.googleapis.com/pul-lib-backup/signoz/<env>/<timestamp> \
+     -e signoz_backup_restore_sqlite_sha256=<sha256>
+   ```
+
+   - Restores `signoz_metadata`, `signoz_analytics` and `signoz_meter` as
+     `restore_check_*`, counts their tables and rows, downloads the SQLite
+     backup and checks its integrity and sha256, then drops the
+     `restore_check_*` databases whatever happened.
+   - Refuses to start if a `restore_check_*` database is left over, or if a
+     replicated table in those databases has no `{uuid}` in its ZooKeeper
+     path (the copy would then share the live table's path).
+   - Ends with `Restore verified.`, or fails with the reasons.
+
+3. **Pass the results to the preflight** of the environment the backup came
+   from: the three `preflight_args` from step 1 plus
+   `-e signoz_preflight_backup_restore_verified=true`.
+
+Done when: the preflight's backup checks pass.
 
 ### Phase C: capacity baseline
 

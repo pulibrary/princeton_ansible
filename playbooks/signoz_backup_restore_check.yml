@@ -1,0 +1,25 @@
+---
+# Restore check for a SigNoz backup, on staging only, for a backup from either
+# environment (roles/signoz_k8s/tasks/backup_restore_check.yml). Restores the
+# small ClickHouse databases as restore_check_*, checks the SQLite backup,
+# then drops the restore_check_* databases. Pass the location and sha256 the
+# backup run printed:
+#
+#   ansible-playbook playbooks/signoz_backup_restore_check.yml \
+#     -e signoz_backup_restore_url=https://storage.googleapis.com/pul-lib-backup/signoz/production/<timestamp> \
+#     -e signoz_backup_restore_sqlite_sha256=<sha256>
+- name: SigNoz backup restore check
+  hosts: k8s_microk8s_primary_staging
+  remote_user: pulsys
+  become: true
+  gather_facts: false
+  vars:
+    runtime_env: staging
+  vars_files:
+    - ../group_vars/signoz/staging.yml
+    - ../group_vars/signoz/vault.yml
+  tasks:
+    - name: Restore the backup under restore_check_* names and check it
+      ansible.builtin.include_role:
+        name: signoz_k8s
+        tasks_from: backup_restore_check
