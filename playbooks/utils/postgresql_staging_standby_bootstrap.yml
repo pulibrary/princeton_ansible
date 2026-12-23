@@ -39,6 +39,9 @@
 # and use the postgres18 host names, IPs and slot names. The upstream's major
 # version must match the group's postgres_version or the play stops.
 # Runbook: nomad/pgcat/PG18_NEW_PAIR.md
+#
+# Figgy staging (figgy-db-staging2 from figgy-db-staging1): PostgreSQL 15,
+# so the default standby_group_vars applies.
 - name: Seed a staging PostgreSQL standby from an explicit upstream
   hosts: "{{ standby_target | default('standby_target_not_set') }}"
   remote_user: pulsys
@@ -53,12 +56,16 @@
     - "../../group_vars/{{ standby_group_vars | default('postgresql') }}/staging.yml"
     - ../../group_vars/postgresql/vault.yml
   vars:
+    # A running cluster on the target is classified 'unexpected' below and
+    # never copied over; this list only narrows which hosts may be named.
     standby_allowed_targets:
+      - figgy-db-staging2.princeton.edu
       - lib-postgres-staging2.princeton.edu
       - lib-postgres-staging3.princeton.edu
       - postgres18-staging1.lib.princeton.edu
       - postgres18-staging2.lib.princeton.edu
     standby_allowed_upstreams:
+      - figgy-db-staging1.princeton.edu
       - lib-postgres-staging1.princeton.edu
       - lib-postgres-staging3.princeton.edu
       - postgres18-staging1.lib.princeton.edu
