@@ -9,15 +9,13 @@ repository upgrades production on its own: production stays pinned to chart
 chart 1.0.0 without `-e signoz_chart_major_change_confirmed=true`
 (`tasks/chart_guard.yml`).
 
-**Status on 2026-12-23.** Staging is on chart 1.1.2 (Phases E and F done;
-the ClickHouse PVC was kept at 450Gi). The ClickHouse filesystem on
-k8s-prod4 is 2.0 TiB with 52% used. Production waits only on:
-
-- the JSON log body ratio from a complete UTC day of staging dual ingestion
-  (Phase F; about 1.3x from the first hours);
-- the production preflight against 1.1.2 ending in GO. Backups are not
-  required there (`signoz_preflight_require_backups: false`); the backup and
-  restore-check playbooks were proven on staging and stay available.
+**Status on 2026-12-23.** Staging and production were upgraded through
+chart 1.0.0 to 1.1.2 (SigNoz v0.156.0, collector v0.166.0); both pin it in
+group_vars. The ClickHouse PVCs were kept. Production measured a JSON body
+ratio of 1.16 (it already wrote the new columns on v0.151.0) and projected
+58% disk at a 2.0 ratio. Backups are not required for production
+(`signoz_preflight_require_backups: false`); the backup and restore-check
+playbooks were proven on staging.
 
 ## Version matrix
 
@@ -390,11 +388,9 @@ ansible-playbook playbooks/signoz.yml -e runtime_env=staging --check --diff -e s
 # The run itself: same command without --check --diff.
 ```
 
-No confirmation flag is needed: 1.0.0 → 1.1.2 stays within 1.x. Once
-staging is on 1.x, a run with the repository pin (0.151.0) is refused by the
-chart guard, so pass these pins on every staging run until the rehearsal is
-over. Then commit `signoz_chart_version: "1.1.2"` and the four image pins to
-`group_vars/signoz/staging.yml`.
+No confirmation flag is needed: 1.0.0 → 1.1.2 stays within 1.x. Both
+environments now pin chart 1.1.2 and its images in group_vars, so a plain
+`ansible-playbook playbooks/signoz.yml -e runtime_env=<env>` keeps them there.
 
 Then run dual ingestion for **at least one complete UTC day**, two to
 three recommended (see "Soak times": in practice 36–48 hours after Phase F
