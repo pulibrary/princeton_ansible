@@ -16,6 +16,10 @@
 #      its final checkpoint to the standby, so staging3 can match it exactly.
 #   3. Wait until staging3 has replayed the old primary's final checkpoint
 #      (the LSN check), then promote staging3.
+#      Then, before PgCat is pointed at it, rebuild the indexes amcheck could
+#      not check and record the new collation version (glibc 2.35 -> 2.39) in
+#      each database: PgCat cannot open connections to a database that warns
+#      about a collation mismatch.
 #   4. Redeploy PgCat (playbooks/nomad_pgcat.yml): the figgy upstream is
 #      already figgy-db-staging3 in the committed config. Nomad rolls the two
 #      allocations one at a time; nomad_pgcat.yml refuses an upstream that is
@@ -50,6 +54,12 @@
     figgy_new_standby_app_name: figgy_db_staging4
     # How far behind staging3 may be before the old primary is stopped.
     figgy_cutover_max_lag_bytes: 16777216
+    # Indexes in figgy_staging that amcheck cannot check (gin on collatable
+    # columns), listed by the collation check on staging3 (2026-12-22). They
+    # are rebuilt after promotion, before the new collation version is recorded.
+    figgy_collation_reindex:
+      - flat_member_ids_array_idx
+      - flat_proxied_file_id_idx
     # Committed config (read from disk, not from the inventory).
     figgy_pgcat_vars: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../group_vars/nomad_pgcat/staging.yml') | from_yaml }}"
     figgy_app_vars: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../group_vars/figgy/staging.yml') | from_yaml }}"
@@ -293,6 +303,57 @@
       register: figgy_new_recovery
       changed_when: false
       failed_when: figgy_new_recovery.stdout != 'f'
+
+    # staging3 runs a newer glibc (2.39) than the old primary (2.35), so every
+    # connection to a database still recorded at 2.35 gets a "collation version
+    # mismatch" WARNING. PgCat drops a server connection that sends a notice
+    # while it starts, and answers "Pool down" to every client (seen on
+    # 2026-12-23). Fix it here, before PgCat is pointed at this host, while
+    # nothing is connected.
+    - name: List the databases whose recorded collation version is stale
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -XAtq
+          - -c
+          - >-
+            SELECT datname FROM pg_database
+            WHERE datallowconn AND datcollversion IS NOT NULL
+              AND datcollversion IS DISTINCT FROM pg_database_collation_actual_version(oid)
+            ORDER BY 1
+      become: true
+      become_user: postgres
+      register: figgy_stale_collation
+      changed_when: false
+
+    - name: Rebuild the indexes amcheck cannot verify (gin on collatable columns)
+      ansible.builtin.command:
+        argv: [psql, -XAtq, -d, figgy_staging, -c, "REINDEX INDEX {{ item }}"]
+      become: true
+      become_user: postgres
+      loop: "{{ figgy_collation_reindex }}"
+      changed_when: true
+      when: "'figgy_staging' in figgy_stale_collation.stdout_lines"
+
+    - name: Record the new collation version in each stale database
+      ansible.builtin.command:
+        argv: [psql, -XAtq, -d, postgres, -c, 'ALTER DATABASE "{{ item }}" REFRESH COLLATION VERSION']
+      become: true
+      become_user: postgres
+      loop: "{{ figgy_stale_collation.stdout_lines }}"
+      changed_when: true
+
+    - name: Confirm no database still warns on connect
+      ansible.builtin.command:
+        argv: [psql, -XAtq, -d, "{{ item }}", -c, "SELECT 1"]
+      become: true
+      become_user: postgres
+      loop: "{{ figgy_stale_collation.stdout_lines }}"
+      register: figgy_collation_check
+      changed_when: false
+      failed_when: >-
+        figgy_collation_check.rc != 0
+        or 'collation version mismatch' in figgy_collation_check.stderr
 
 # Redeploy PgCat from the committed config, which names figgy-db-staging3.
 # This play runs on the PRODUCTION Nomad cluster (staging node pool). In
