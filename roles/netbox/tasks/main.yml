@@ -32,20 +32,41 @@
     update_cache: true
     cache_valid_time: 3600
 
-- name: NetBox | read the system Python version
-  ansible.builtin.command:
-    argv: [python3, -c, "import platform; print(platform.python_version())"]
-  register: netbox_python_version
-  changed_when: false
-  check_mode: false
+# Same as cdh-ansible's build_dependencies role: uv from the astral-uv snap,
+# with a minimum version.
+- name: NetBox | install uv
+  community.general.snap:
+    name: astral-uv
+    classic: true
 
-- name: NetBox | check the system Python is supported
+- name: NetBox | check the uv version
+  when: not ansible_check_mode
+  block:
+    - name: NetBox | read the installed uv version
+      ansible.builtin.command:
+        argv: ["{{ netbox_uv }}", self, version, --short]
+      register: netbox_uv_version
+      changed_when: false
+
+    - name: NetBox | check uv meets the minimum version
+      ansible.builtin.assert:
+        that:
+          - netbox_uv_version.stdout is version(netbox_min_uv_version, '>=', version_type='semver')
+        fail_msg: "Expected uv >= {{ netbox_min_uv_version }}, got {{ netbox_uv_version.stdout }}."
+        quiet: true
+
+- name: NetBox | check the Python interpreter exists
+  ansible.builtin.stat:
+    path: "{{ netbox_python }}"
+  register: netbox_python_stat
+
+- name: NetBox | check the Python interpreter is present
   ansible.builtin.assert:
     that:
-      - netbox_python_version.stdout is version(netbox_python_min_version, '>=')
+      - netbox_python_stat.stat.exists
     fail_msg: >-
-      NetBox {{ netbox_version }} needs Python {{ netbox_python_min_version }}
-      or later; this host has {{ netbox_python_version.stdout }}.
+      {{ netbox_python }} is missing. NetBox {{ netbox_version }} needs Python
+      3.12 or later; set netbox_python_version to one this host provides.
     quiet: true
 
 - name: NetBox | create the system group
@@ -53,6 +74,7 @@
     name: "{{ netbox_group }}"
     system: true
 
+# The home directory holds uv's cache (~/.cache/uv).
 - name: NetBox | create the system user
   ansible.builtin.user:
     name: "{{ netbox_user }}"
@@ -81,14 +103,29 @@
     dest: "{{ netbox_install_root }}"
     remote_src: true
     creates: "{{ netbox_release_path }}/netbox/manage.py"
-    owner: root
-    group: root
+    owner: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
+
+# As in cdh-ansible, the app user owns the code and its virtualenv, and runs
+# uv and manage.py.
+- name: NetBox | give the app user the release directory
+  ansible.builtin.file:
+    path: "{{ netbox_release_path }}"
+    owner: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
+    recurse: true
+
+# upgrade.sh (used before uv) left a pip virtualenv at venv/.
+- name: NetBox | remove the old upgrade.sh virtualenv
+  ansible.builtin.file:
+    path: "{{ netbox_release_path }}/venv"
+    state: absent
 
 - name: NetBox | write configuration.py
   ansible.builtin.template:
     src: configuration.py.j2
     dest: "{{ netbox_release_path }}/netbox/netbox/configuration.py"
-    owner: root
+    owner: "{{ netbox_user }}"
     group: "{{ netbox_group }}"
     mode: "0640"
   no_log: true
@@ -100,22 +137,63 @@
   ansible.builtin.template:
     src: gunicorn.py.j2
     dest: "{{ netbox_release_path }}/gunicorn.py"
-    owner: root
-    group: root
+    owner: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
     mode: "0644"
   notify: Restart netbox
 
-- name: NetBox | write local_requirements.txt
-  ansible.builtin.copy:
-    content: "{{ (netbox_local_requirements | join('\n') + '\n') if netbox_local_requirements else '' }}"
-    dest: "{{ netbox_release_path }}/local_requirements.txt"
-    owner: root
-    group: root
-    mode: "0644"
-  register: netbox_local_requirements_file
+- name: NetBox | create the virtualenv and install dependencies with uv
+  become: true
+  become_user: "{{ netbox_user }}"
+  environment:
+    UV_NO_CACHE: "{{ '1' if netbox_uv_no_cache | bool else '0' }}"
+  block:
+    - name: NetBox | create the virtualenv with uv
+      ansible.builtin.command:
+        argv:
+          - "{{ netbox_uv }}"
+          - venv
+          - "{{ netbox_venv_path }}"
+          - "--python={{ netbox_python }}"
+          - --prompt
+          - "netbox-{{ netbox_version }}"
+          - --no-progress
+        creates: "{{ netbox_venv_path }}/pyvenv.cfg"
 
-# upgrade.sh migrates the database, so the app's database path must work
-# before it runs. Fail here with a clear message instead of halfway through.
+    # NetBox's pyproject.toml reads its dependencies from requirements.txt and
+    # there is no uv.lock, so `uv sync --locked` is not possible. This is
+    # cdh-ansible's requirements.txt path (uv pip install -r).
+    - name: NetBox | install Python dependencies from requirements.txt
+      ansible.builtin.command:
+        argv:
+          - "{{ netbox_uv }}"
+          - pip
+          - install
+          - --python
+          - "{{ netbox_venv_path }}"
+          - -r
+          - "{{ netbox_release_path }}/requirements.txt"
+        chdir: "{{ netbox_release_path }}"
+      register: netbox_requirements_install
+      changed_when: >-
+        netbox_requirements_install.stderr is search('(?m)^(Installed|Uninstalled) [0-9]+ packages?')
+      notify:
+        - Restart netbox
+        - Restart netbox-rq
+
+    - name: NetBox | install additional Python packages
+      ansible.builtin.command:
+        argv: "{{ [netbox_uv, 'pip', 'install', '--python', netbox_venv_path] + netbox_local_requirements }}"
+      register: netbox_extra_install
+      changed_when: >-
+        netbox_extra_install.stderr is search('(?m)^(Installed|Uninstalled) [0-9]+ packages?')
+      when: netbox_local_requirements | length > 0
+      notify:
+        - Restart netbox
+        - Restart netbox-rq
+
+# Migrations go through PgCat, so the database path must work first. Fail
+# here with a clear message instead of halfway through.
 - name: NetBox | check the database is reachable
   ansible.builtin.wait_for:
     host: "{{ netbox_db_host }}"
@@ -130,27 +208,73 @@
     timeout: 10
   when: not ansible_check_mode
 
-# upgrade.sh builds a fresh venv, installs requirements, migrates and
-# collects static files. It runs once per release (the marker), and again
-# when local_requirements.txt changes.
-- name: NetBox | run upgrade.sh for this release
-  ansible.builtin.command:
-    cmd: ./upgrade.sh
-    chdir: "{{ netbox_release_path }}"
-    creates: "{{ omit if netbox_local_requirements_file is changed else netbox_release_path + '/venv/.ansible-upgraded' }}"
+# The steps upgrade.sh runs, as cdh-ansible's django role runs them: through
+# community.general.django_manage in the uv virtualenv.
+- name: NetBox | run Django management commands
+  become: true
+  become_user: "{{ netbox_user }}"
   environment:
-    PYTHON: /usr/bin/python3
-  register: netbox_upgrade
-  notify:
-    - Restart netbox
-    - Restart netbox-rq
+    LANG: C.UTF-8
+    LC_ALL: C.UTF-8
+    PYTHONIOENCODING: utf-8
+    PYTHONUTF8: "1"
+  block:
+    - name: NetBox | run database migrations
+      community.general.django_manage:
+        command: migrate
+        project_path: "{{ netbox_release_path }}/netbox"
+        virtualenv: "{{ netbox_venv_path }}"
+      register: netbox_migrate
+      notify:
+        - Restart netbox
+        - Restart netbox-rq
 
-- name: NetBox | mark this release as upgraded
-  ansible.builtin.file:
-    path: "{{ netbox_release_path }}/venv/.ansible-upgraded"
-    state: touch
-    mode: "0644"
-  when: netbox_upgrade is changed
+    # The in-app documentation; collectstatic warns while it is missing.
+    - name: NetBox | build the documentation
+      ansible.builtin.command:
+        argv: ["{{ netbox_venv_path }}/bin/zensical", build]
+        chdir: "{{ netbox_release_path }}"
+        creates: "{{ netbox_release_path }}/netbox/project-static/docs/index.html"
+
+    - name: NetBox | collect static files
+      community.general.django_manage:
+        command: collectstatic
+        project_path: "{{ netbox_release_path }}/netbox"
+        virtualenv: "{{ netbox_venv_path }}"
+
+    # Data maintenance upgrade.sh runs after migrating. Runs when migrations
+    # ran or dependencies changed, and on every run until it has succeeded
+    # once for this release (the marker), so a failed run is retried.
+    - name: NetBox | check whether maintenance has run for this release
+      ansible.builtin.stat:
+        path: "{{ netbox_release_path }}/.ansible-maintenance-done"
+      register: netbox_maintenance_marker
+
+    - name: NetBox | run post-upgrade maintenance
+      community.general.django_manage:
+        command: "{{ item }}"
+        project_path: "{{ netbox_release_path }}/netbox"
+        virtualenv: "{{ netbox_venv_path }}"
+      loop:
+        - trace_paths --no-input
+        - rebuild_config_context_cache
+        - remove_stale_contenttypes --no-input
+        - reindex --lazy
+        - clearsessions
+      register: netbox_maintenance
+      when: >-
+        netbox_migrate is changed
+        or netbox_requirements_install is changed
+        or not netbox_maintenance_marker.stat.exists
+
+    - name: NetBox | mark maintenance as done for this release
+      ansible.builtin.file:
+        path: "{{ netbox_release_path }}/.ansible-maintenance-done"
+        state: touch
+        owner: "{{ netbox_user }}"
+        group: "{{ netbox_group }}"
+        mode: "0644"
+      when: netbox_maintenance is not skipped
 
 - name: NetBox | point the live symlink at this release
   ansible.builtin.file:
@@ -189,28 +313,14 @@
     - netbox
     - netbox-rq
 
-- name: NetBox | check whether the local superuser exists
-  ansible.builtin.command:
-    argv:
-      - "{{ netbox_path }}/venv/bin/python3"
-      - "{{ netbox_path }}/netbox/manage.py"
-      - shell
-      - --command
-      - >-
-        from django.contrib.auth import get_user_model;
-        print(get_user_model().objects.filter(username='{{ netbox_superuser_name }}').exists())
-  become: true
-  become_user: "{{ netbox_user }}"
-  register: netbox_superuser_check
-  changed_when: false
-  check_mode: false
-  when: not ansible_check_mode
-
+# createsuperuser refuses an existing username, so this is safe to rerun:
+# "already taken" counts as no change. (A separate exists-check through
+# `manage.py shell` broke on Django 6, which prints an auto-import line.)
 - name: NetBox | create the local superuser
   ansible.builtin.command:
     argv:
-      - "{{ netbox_path }}/venv/bin/python3"
-      - "{{ netbox_path }}/netbox/manage.py"
+      - "{{ netbox_venv_path }}/bin/python"
+      - "{{ netbox_release_path }}/netbox/manage.py"
       - createsuperuser
       - --no-input
       - --username
@@ -221,11 +331,13 @@
     DJANGO_SUPERUSER_PASSWORD: "{{ netbox_superuser_password }}"
   become: true
   become_user: "{{ netbox_user }}"
+  register: netbox_superuser_create
   no_log: true
-  changed_when: true
-  when:
-    - not ansible_check_mode
-    - netbox_superuser_check.stdout | trim == 'False'
+  changed_when: netbox_superuser_create.rc == 0
+  failed_when:
+    - netbox_superuser_create.rc != 0
+    - "'already taken' not in netbox_superuser_create.stderr"
+  when: not ansible_check_mode
 
 - name: NetBox | write the nginx site
   ansible.builtin.template:

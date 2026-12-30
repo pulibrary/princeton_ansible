@@ -17,13 +17,26 @@
     - ../group_vars/netbox/vault.yml
 
   # PgCat, not this host, opens the database connections. Without these
-  # lines the pool reports "Pool down" and upgrade.sh cannot migrate.
+  # lines the pool reports "Pool down" and migrations cannot run.
   pre_tasks:
+    # Resolve on the database server: it sees the addresses PgCat connects
+    # from, and the controller may not resolve lib.princeton.edu names.
+    - name: NetBox | resolve the PgCat hosts on the database server
+      ansible.builtin.command:
+        argv: [getent, ahostsv4, "{{ item }}"]
+      loop: "{{ groups[netbox_pgcat_client_group] }}"
+      delegate_to: "{{ postgres_host }}"
+      register: netbox_pgcat_hosts
+      changed_when: false
+      check_mode: false
+
     - name: NetBox | allow the PgCat hosts to log in as the NetBox user
       ansible.builtin.lineinfile:
         path: "/etc/postgresql/{{ postgres_version }}/main/pg_hba.conf"
-        line: "host  {{ netbox_db_name }}  {{ netbox_db_user }}  {{ item }}/32  scram-sha-256"
-      loop: "{{ netbox_pgcat_client_addresses }}"
+        line: "host  {{ netbox_db_name }}  {{ netbox_db_user }}  {{ item.stdout.split()[0] }}/32  scram-sha-256"
+      loop: "{{ netbox_pgcat_hosts.results }}"
+      loop_control:
+        label: "{{ item.item }} {{ item.stdout.split()[0] }}"
       delegate_to: "{{ postgres_host }}"
       notify: Reload PostgreSQL on the database server
 

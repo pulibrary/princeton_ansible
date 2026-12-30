@@ -6,8 +6,16 @@ netbox_archive_url: "https://github.com/netbox-community/netbox/archive/refs/tag
 netbox_install_root: "/opt"
 netbox_release_path: "{{ netbox_install_root }}/netbox-{{ netbox_version }}"
 netbox_path: "{{ netbox_install_root }}/netbox"
-# NetBox 4.7 supports Python 3.12, 3.13 and 3.14.
-netbox_python_min_version: "3.12"
+# Python and uv, the way cdh-ansible sets them up: uv from the astral-uv
+# snap creates <release>/.venv from the system interpreter named here.
+# NetBox 4.7 supports Python 3.12, 3.13 and 3.14; 3.12 is noble's python3.
+netbox_python_version: "3.12"
+netbox_python: "/usr/bin/python{{ netbox_python_version }}"
+netbox_uv: "/snap/bin/uv"
+netbox_min_uv_version: "0.13.6"
+netbox_venv_path: "{{ netbox_release_path }}/.venv"
+# true sets UV_NO_CACHE (no ~/.cache/uv in the netbox user home).
+netbox_uv_no_cache: false
 
 netbox_user: "netbox"
 netbox_group: "netbox"
@@ -78,10 +86,9 @@ netbox_gunicorn_max_requests: 5000
 netbox_gunicorn_max_requests_jitter: 500
 
 netbox_system_packages:
-  - python3
-  - python3-pip
-  - python3-venv
-  - python3-dev
+  - "python{{ netbox_python_version }}"
+  - "python{{ netbox_python_version }}-dev"
+  - snapd
   - build-essential
   - libxml2-dev
   - libxslt1-dev
@@ -91,5 +98,5 @@ netbox_system_packages:
   - zlib1g-dev
   - nginx
 
-# Extra Python packages for local_requirements.txt (plugins, django-storages).
+# Extra Python packages (plugins, django-storages), installed with uv pip.
 netbox_local_requirements: []
