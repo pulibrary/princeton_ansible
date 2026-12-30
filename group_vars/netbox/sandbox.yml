@@ -1,15 +1,14 @@
 ---
-# NetBox sandbox on netbox-sbx1, served as https://netbox-sbx.lib.princeton.edu
-# through the staging load balancers (roles/nginxplus/files/conf/http/dev/
-# netbox_sandbox.conf). Secrets are in vault.yml next to this file.
 netbox_public_hostname: "netbox-sbx.lib.princeton.edu"
 
-# psql_client creates the database and user on the real PostgreSQL 18 server
-# and adds this host to its pg_hba.conf. The app itself connects through
 # PgCat (pool "netbox_sandbox", upstream postgres18, in
 # group_vars/nomad_pgcat/staging.yml).
 postgres_host: "postgres18-staging1.lib.princeton.edu"
 postgres_version: 18
+# psql_client connects as the postgres OS user over the local socket (peer
+# auth). group_vars/all/vars.yml sets this to the vault's admin user, which
+# does not exist as an OS user on postgres18-staging1; same override as orcid.
+postgres_admin_user: "postgres"
 application_db_name: "{{ netbox_db_name }}"
 application_dbuser_name: "{{ netbox_db_user }}"
 application_dbuser_password: "{{ netbox_db_password }}"
@@ -35,7 +34,7 @@ netbox_entra_client_secret: "{{ vault_netbox_sandbox_entra_client_secret }}"
 netbox_entra_tenant_id: "{{ vault_netbox_entra_tenant_id }}"
 
 netbox_superuser_name: "admin"
-netbox_superuser_email: ""
+netbox_superuser_email: "lib-it-ops@princeton.edu"
 netbox_superuser_password: "{{ vault_netbox_sandbox_superuser_password }}"
 
 # Each gunicorn thread can hold one database connection, so workers x
