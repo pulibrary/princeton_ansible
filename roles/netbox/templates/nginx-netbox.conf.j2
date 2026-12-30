@@ -1,0 +1,25 @@
+# {{ ansible_managed }}
+# Plain HTTP: the load balancer terminates TLS for {{ netbox_public_hostname }}
+# and proxies here. Static files are served directly; the rest goes to
+# gunicorn.
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name {{ netbox_allowed_hosts | join(' ') }};
+
+    client_max_body_size 25m;
+
+    location /static/ {
+        alias {{ netbox_path }}/netbox/static/;
+    }
+
+    location / {
+        proxy_pass http://{{ netbox_gunicorn_bind }};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Keep the load balancer's scheme (https), so Django builds https
+        # URLs and the Entra redirect URI matches.
+        proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+    }
+}

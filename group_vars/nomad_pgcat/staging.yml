@@ -261,6 +261,19 @@ pgcat_pools:
       - username: "cdh_shxco"
         password: "{{ vault_pgcat_staging_cdh_shxco_password }}"
         pool_size: 4
+  # NetBox sandbox (group_vars/netbox/sandbox.yml, credentials from
+  # group_vars/netbox/vault.yml) on the PostgreSQL 18 server. Session mode is
+  # required: NetBox takes session-level advisory locks when it allocates
+  # prefixes, IPs and VLANs. CONN_MAX_AGE is 0, so each request holds a
+  # connection only while it runs; 8 covers gunicorn (3 workers x 2
+  # threads) plus the RQ worker. Budget against postgres18: 8 x 2 = 16 <= 360.
+  - name: "netbox_sandbox"  # group_vars/netbox
+    database: "netbox_sandbox"
+    upstream: "postgres18"
+    users:
+      - username: "netbox_sandbox"
+        password: "{{ vault_netbox_sandbox_db_password }}"
+        pool_size: 8
   # Figgy staging (group_vars/figgy/staging.yml, credentials from
   # group_vars/figgy/vault.yml). Session mode, like every other pool: Figgy is
   # Rails, which uses prepared statements, advisory locks for migrations and

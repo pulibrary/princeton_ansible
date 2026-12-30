@@ -1,0 +1,65 @@
+# {{ ansible_managed }}
+# NetBox {{ netbox_version }} configuration. See
+# https://netboxlabs.com/docs/netbox/configuration/
+
+ALLOWED_HOSTS = {{ netbox_allowed_hosts | to_json }}
+
+# The load balancer terminates TLS and sends X-Forwarded-Proto: https.
+CSRF_TRUSTED_ORIGINS = {{ ['https://' + netbox_public_hostname] | to_json }}
+
+API_TOKEN_PEPPERS = {
+{% for id, pepper in netbox_api_token_peppers | dictsort %}
+    {{ id | int }}: {{ pepper | to_json }},
+{% endfor %}
+}
+
+SECRET_KEY = {{ netbox_secret_key | to_json }}
+
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': {{ netbox_db_name | to_json }},
+        'USER': {{ netbox_db_user | to_json }},
+        'PASSWORD': {{ netbox_db_password | to_json }},
+        'HOST': {{ netbox_db_host | to_json }},
+        'PORT': {{ netbox_db_port | string | to_json }},
+        'CONN_MAX_AGE': {{ netbox_db_conn_max_age | int }},
+    }
+}
+
+REDIS = {
+    'tasks': {
+        'HOST': {{ netbox_redis_host | to_json }},
+        'PORT': {{ netbox_redis_port | int }},
+        'PASSWORD': {{ netbox_redis_password | to_json }},
+        'DATABASE': {{ netbox_redis_tasks_db | int }},
+        'SSL': {{ 'True' if netbox_redis_ssl | bool else 'False' }},
+    },
+    'caching': {
+        'HOST': {{ netbox_redis_host | to_json }},
+        'PORT': {{ netbox_redis_port | int }},
+        'PASSWORD': {{ netbox_redis_password | to_json }},
+        'DATABASE': {{ netbox_redis_caching_db | int }},
+        'SSL': {{ 'True' if netbox_redis_ssl | bool else 'False' }},
+    },
+}
+
+MEDIA_ROOT = {{ netbox_media_root | to_json }}
+SCRIPTS_ROOT = {{ netbox_scripts_root | to_json }}
+REPORTS_ROOT = {{ netbox_reports_root | to_json }}
+
+TIME_ZONE = {{ netbox_time_zone | to_json }}
+LOGIN_REQUIRED = {{ 'True' if netbox_login_required | bool else 'False' }}
+DEBUG = {{ 'True' if netbox_debug | bool else 'False' }}
+
+{% if netbox_entra_enabled | bool %}
+# Microsoft Entra ID (single tenant). Users are created on first login with
+# no permissions. Redirect URI registered in Entra:
+# https://{{ netbox_public_hostname }}/oauth/complete/azuread-tenant-oauth2/
+REMOTE_AUTH_BACKEND = 'social_core.backends.azuread_tenant.AzureADTenantOAuth2'
+SOCIAL_AUTH_AZUREAD_TENANT_OAUTH2_KEY = {{ netbox_entra_client_id | to_json }}
+SOCIAL_AUTH_AZUREAD_TENANT_OAUTH2_SECRET = {{ netbox_entra_client_secret | to_json }}
+SOCIAL_AUTH_AZUREAD_TENANT_OAUTH2_TENANT_ID = {{ netbox_entra_tenant_id | to_json }}
+# NetBox only sees HTTP from the load balancer; build https redirect URIs.
+SOCIAL_AUTH_REDIRECT_IS_HTTPS = True
+{% endif %}

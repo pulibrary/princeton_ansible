@@ -1,0 +1,21 @@
+---
+# NetBox Community. Only the sandbox exists so far:
+#   ansible-playbook playbooks/netbox.yml
+# Before the first run:
+#   - PgCat must serve the netbox_sandbox pool (playbooks/nomad_pgcat.yml),
+#     because the role migrates the database through PgCat.
+#   - group_vars/netbox/vault.yml needs the Entra app registration values.
+- name: NetBox | install and configure
+  hosts: netbox_{{ runtime_env | default('sandbox') }}
+  remote_user: pulsys
+  become: true
+  vars_files:
+    - ../group_vars/all/vars.yml
+    # vault_postgres_admin_password, used by psql_client.
+    - ../group_vars/all/vault.yml
+    - ../group_vars/netbox/{{ runtime_env | default('sandbox') }}.yml
+    - ../group_vars/netbox/vault.yml
+
+  roles:
+    - role: psql_client
+    - role: netbox

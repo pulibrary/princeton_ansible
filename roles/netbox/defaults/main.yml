@@ -1,0 +1,95 @@
+---
+# Release to install. Each release unpacks to /opt/netbox-<version> and
+# /opt/netbox points at the live one, as the upstream install guide suggests.
+netbox_version: "4.7.8"
+netbox_archive_url: "https://github.com/netbox-community/netbox/archive/refs/tags/v{{ netbox_version }}.tar.gz"
+netbox_install_root: "/opt"
+netbox_release_path: "{{ netbox_install_root }}/netbox-{{ netbox_version }}"
+netbox_path: "{{ netbox_install_root }}/netbox"
+# NetBox 4.7 supports Python 3.12, 3.13 and 3.14.
+netbox_python_min_version: "3.12"
+
+netbox_user: "netbox"
+netbox_group: "netbox"
+
+# Uploads, scripts and reports live outside the release directory, so an
+# upgrade (a new release directory) keeps them without copying.
+netbox_data_path: "/var/lib/netbox"
+netbox_media_root: "{{ netbox_data_path }}/media"
+netbox_scripts_root: "{{ netbox_data_path }}/scripts"
+netbox_reports_root: "{{ netbox_data_path }}/reports"
+
+# Public name served by the load balancer. The local nginx also answers to
+# the host's own name so it can be checked directly.
+netbox_public_hostname: "netbox.example.org"
+netbox_allowed_hosts:
+  - "{{ netbox_public_hostname }}"
+  - "{{ inventory_hostname }}"
+
+# configuration.py secrets. Generate with netbox/generate_secret_key.py.
+netbox_secret_key: ""
+# API_TOKEN_PEPPERS: {id: pepper}. Keep old ids when adding new ones, or
+# existing tokens stop working.
+netbox_api_token_peppers: {}
+
+# Database. netbox_db_host is what the app connects to (PgCat), not the
+# server psql_client creates the database on.
+netbox_db_host: "localhost"
+netbox_db_port: 5432
+netbox_db_name: "netbox"
+netbox_db_user: "netbox"
+netbox_db_password: ""
+# 0 closes the connection after each request. Through PgCat in session
+# mode, a persistent connection holds a server connection for its whole
+# life, so keeping it short keeps the pool free.
+netbox_db_conn_max_age: 0
+
+# Redis: NetBox needs two databases, one for tasks and one for caching.
+netbox_redis_host: "localhost"
+netbox_redis_port: 6379
+netbox_redis_password: ""
+netbox_redis_ssl: false
+netbox_redis_tasks_db: 0
+netbox_redis_caching_db: 1
+
+netbox_time_zone: "America/New_York"
+netbox_login_required: true
+netbox_debug: false
+
+# Microsoft Entra ID single sign-on (single tenant). The app registration's
+# redirect URI is https://<netbox_public_hostname>/oauth/complete/azuread-tenant-oauth2/
+netbox_entra_enabled: false
+netbox_entra_client_id: ""
+netbox_entra_client_secret: ""
+netbox_entra_tenant_id: ""
+
+# Local break-glass superuser, created once. Entra users are created on
+# first login with no permissions; promote them from this account.
+netbox_superuser_name: "admin"
+netbox_superuser_email: ""
+netbox_superuser_password: ""
+
+# gunicorn
+netbox_gunicorn_bind: "127.0.0.1:8001"
+netbox_gunicorn_workers: "{{ (ansible_facts['processor_vcpus'] | default(1) | int) * 2 + 1 }}"
+netbox_gunicorn_threads: 3
+netbox_gunicorn_timeout: 120
+netbox_gunicorn_max_requests: 5000
+netbox_gunicorn_max_requests_jitter: 500
+
+netbox_system_packages:
+  - python3
+  - python3-pip
+  - python3-venv
+  - python3-dev
+  - build-essential
+  - libxml2-dev
+  - libxslt1-dev
+  - libffi-dev
+  - libpq-dev
+  - libssl-dev
+  - zlib1g-dev
+  - nginx
+
+# Extra Python packages for local_requirements.txt (plugins, django-storages).
+netbox_local_requirements: []

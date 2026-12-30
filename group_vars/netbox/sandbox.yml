@@ -1,0 +1,44 @@
+---
+# NetBox sandbox on netbox-sbx1, served as https://netbox-sbx.lib.princeton.edu
+# through the staging load balancers (roles/nginxplus/files/conf/http/dev/
+# netbox_sandbox.conf). Secrets are in vault.yml next to this file.
+netbox_public_hostname: "netbox-sbx.lib.princeton.edu"
+
+# psql_client creates the database and user on the real PostgreSQL 18 server
+# and adds this host to its pg_hba.conf. The app itself connects through
+# PgCat (pool "netbox_sandbox", upstream postgres18, in
+# group_vars/nomad_pgcat/staging.yml).
+postgres_host: "postgres18-staging1.lib.princeton.edu"
+postgres_version: 18
+application_db_name: "{{ netbox_db_name }}"
+application_dbuser_name: "{{ netbox_db_user }}"
+application_dbuser_password: "{{ netbox_db_password }}"
+application_dbuser_role_attr_flags: ""
+
+netbox_db_host: "lib-postgres-staging.princeton.edu"
+netbox_db_name: "netbox_sandbox"
+netbox_db_user: "netbox_sandbox"
+netbox_db_password: "{{ vault_netbox_sandbox_db_password }}"
+
+# lib-redis-staging1 (no AUTH). Staging apps already use 0 and 4-9.
+netbox_redis_host: "lib-redis-staging1.princeton.edu"
+netbox_redis_tasks_db: 10
+netbox_redis_caching_db: 11
+
+netbox_secret_key: "{{ vault_netbox_sandbox_secret_key }}"
+netbox_api_token_peppers:
+  1: "{{ vault_netbox_sandbox_api_token_pepper_1 }}"
+
+netbox_entra_enabled: true
+netbox_entra_client_id: "{{ vault_netbox_sandbox_entra_client_id }}"
+netbox_entra_client_secret: "{{ vault_netbox_sandbox_entra_client_secret }}"
+netbox_entra_tenant_id: "{{ vault_netbox_entra_tenant_id }}"
+
+netbox_superuser_name: "admin"
+netbox_superuser_email: ""
+netbox_superuser_password: "{{ vault_netbox_sandbox_superuser_password }}"
+
+# Each gunicorn thread can hold one database connection, so workers x
+# threads + 1 (RQ worker) must stay within the PgCat pool_size (8).
+netbox_gunicorn_workers: 3
+netbox_gunicorn_threads: 2

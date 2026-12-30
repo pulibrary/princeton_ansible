@@ -1,0 +1,256 @@
+---
+- name: NetBox | check required settings
+  ansible.builtin.assert:
+    that:
+      - netbox_secret_key | length >= 50
+      - netbox_api_token_peppers | length > 0
+      - netbox_db_password | length > 0
+      - netbox_superuser_password | length > 0
+    fail_msg: >-
+      Set netbox_secret_key (50+ characters), netbox_api_token_peppers,
+      netbox_db_password and netbox_superuser_password, normally from
+      group_vars/netbox/vault.yml.
+    quiet: true
+
+- name: NetBox | check Entra settings
+  ansible.builtin.assert:
+    that:
+      - netbox_entra_client_id | length > 0
+      - netbox_entra_client_secret | length > 0
+      - netbox_entra_tenant_id | length > 0
+      - "'REPLACE_ME' not in [netbox_entra_client_id, netbox_entra_client_secret, netbox_entra_tenant_id]"
+    fail_msg: >-
+      netbox_entra_enabled is true, but the Entra client id, secret or tenant
+      id is empty or still REPLACE_ME in group_vars/netbox/vault.yml.
+    quiet: true
+  when: netbox_entra_enabled | bool
+
+- name: NetBox | install system packages
+  ansible.builtin.apt:
+    name: "{{ netbox_system_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: NetBox | read the system Python version
+  ansible.builtin.command:
+    argv: [python3, -c, "import platform; print(platform.python_version())"]
+  register: netbox_python_version
+  changed_when: false
+  check_mode: false
+
+- name: NetBox | check the system Python is supported
+  ansible.builtin.assert:
+    that:
+      - netbox_python_version.stdout is version(netbox_python_min_version, '>=')
+    fail_msg: >-
+      NetBox {{ netbox_version }} needs Python {{ netbox_python_min_version }}
+      or later; this host has {{ netbox_python_version.stdout }}.
+    quiet: true
+
+- name: NetBox | create the system group
+  ansible.builtin.group:
+    name: "{{ netbox_group }}"
+    system: true
+
+- name: NetBox | create the system user
+  ansible.builtin.user:
+    name: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ netbox_data_path }}"
+    create_home: false
+
+- name: NetBox | create data directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
+    mode: "0750"
+  loop:
+    - "{{ netbox_data_path }}"
+    - "{{ netbox_media_root }}"
+    - "{{ netbox_scripts_root }}"
+    - "{{ netbox_reports_root }}"
+
+- name: NetBox | download and unpack the release
+  ansible.builtin.unarchive:
+    src: "{{ netbox_archive_url }}"
+    dest: "{{ netbox_install_root }}"
+    remote_src: true
+    creates: "{{ netbox_release_path }}/netbox/manage.py"
+    owner: root
+    group: root
+
+- name: NetBox | write configuration.py
+  ansible.builtin.template:
+    src: configuration.py.j2
+    dest: "{{ netbox_release_path }}/netbox/netbox/configuration.py"
+    owner: root
+    group: "{{ netbox_group }}"
+    mode: "0640"
+  no_log: true
+  notify:
+    - Restart netbox
+    - Restart netbox-rq
+
+- name: NetBox | write gunicorn.py
+  ansible.builtin.template:
+    src: gunicorn.py.j2
+    dest: "{{ netbox_release_path }}/gunicorn.py"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart netbox
+
+- name: NetBox | write local_requirements.txt
+  ansible.builtin.copy:
+    content: "{{ (netbox_local_requirements | join('\n') + '\n') if netbox_local_requirements else '' }}"
+    dest: "{{ netbox_release_path }}/local_requirements.txt"
+    owner: root
+    group: root
+    mode: "0644"
+  register: netbox_local_requirements_file
+
+# upgrade.sh migrates the database, so the app's database path must work
+# before it runs. Fail here with a clear message instead of halfway through.
+- name: NetBox | check the database is reachable
+  ansible.builtin.wait_for:
+    host: "{{ netbox_db_host }}"
+    port: "{{ netbox_db_port }}"
+    timeout: 10
+  when: not ansible_check_mode
+
+- name: NetBox | check Redis is reachable
+  ansible.builtin.wait_for:
+    host: "{{ netbox_redis_host }}"
+    port: "{{ netbox_redis_port }}"
+    timeout: 10
+  when: not ansible_check_mode
+
+# upgrade.sh builds a fresh venv, installs requirements, migrates and
+# collects static files. It runs once per release (the marker), and again
+# when local_requirements.txt changes.
+- name: NetBox | run upgrade.sh for this release
+  ansible.builtin.command:
+    cmd: ./upgrade.sh
+    chdir: "{{ netbox_release_path }}"
+    creates: "{{ omit if netbox_local_requirements_file is changed else netbox_release_path + '/venv/.ansible-upgraded' }}"
+  environment:
+    PYTHON: /usr/bin/python3
+  register: netbox_upgrade
+  notify:
+    - Restart netbox
+    - Restart netbox-rq
+
+- name: NetBox | mark this release as upgraded
+  ansible.builtin.file:
+    path: "{{ netbox_release_path }}/venv/.ansible-upgraded"
+    state: touch
+    mode: "0644"
+  when: netbox_upgrade is changed
+
+- name: NetBox | point the live symlink at this release
+  ansible.builtin.file:
+    src: "{{ netbox_release_path }}"
+    dest: "{{ netbox_path }}"
+    state: link
+    force: true
+  notify:
+    - Restart netbox
+    - Restart netbox-rq
+
+- name: NetBox | install systemd units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - netbox.service
+    - netbox-rq.service
+  notify:
+    - Reload systemd
+    - Restart netbox
+    - Restart netbox-rq
+
+- name: NetBox | flush handlers so units and config are current
+  ansible.builtin.meta: flush_handlers
+
+- name: NetBox | enable and start services
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop:
+    - netbox
+    - netbox-rq
+
+- name: NetBox | check whether the local superuser exists
+  ansible.builtin.command:
+    argv:
+      - "{{ netbox_path }}/venv/bin/python3"
+      - "{{ netbox_path }}/netbox/manage.py"
+      - shell
+      - --command
+      - >-
+        from django.contrib.auth import get_user_model;
+        print(get_user_model().objects.filter(username='{{ netbox_superuser_name }}').exists())
+  become: true
+  become_user: "{{ netbox_user }}"
+  register: netbox_superuser_check
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: NetBox | create the local superuser
+  ansible.builtin.command:
+    argv:
+      - "{{ netbox_path }}/venv/bin/python3"
+      - "{{ netbox_path }}/netbox/manage.py"
+      - createsuperuser
+      - --no-input
+      - --username
+      - "{{ netbox_superuser_name }}"
+      - --email
+      - "{{ netbox_superuser_email }}"
+  environment:
+    DJANGO_SUPERUSER_PASSWORD: "{{ netbox_superuser_password }}"
+  become: true
+  become_user: "{{ netbox_user }}"
+  no_log: true
+  changed_when: true
+  when:
+    - not ansible_check_mode
+    - netbox_superuser_check.stdout | trim == 'False'
+
+- name: NetBox | write the nginx site
+  ansible.builtin.template:
+    src: nginx-netbox.conf.j2
+    dest: /etc/nginx/sites-available/netbox.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload nginx
+
+- name: NetBox | enable the nginx site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/netbox.conf
+    dest: /etc/nginx/sites-enabled/netbox.conf
+    state: link
+  notify: Reload nginx
+
+- name: NetBox | disable the default nginx site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload nginx
+
+- name: NetBox | enable and start nginx
+  ansible.builtin.systemd_service:
+    name: nginx
+    state: started
+    enabled: true
