@@ -34,10 +34,18 @@
 
 # Same as cdh-ansible's build_dependencies role: uv from the astral-uv snap,
 # with a minimum version.
-- name: NetBox | install uv
-  community.general.snap:
-    name: astral-uv
-    classic: true
+- name: NetBox | install uv from the snap store
+  when: netbox_install_uv_snap | bool
+  block:
+    - name: NetBox | install snapd
+      ansible.builtin.apt:
+        name: snapd
+        state: present
+
+    - name: NetBox | install uv
+      community.general.snap:
+        name: astral-uv
+        classic: true
 
 - name: NetBox | check the uv version
   when: not ansible_check_mode
@@ -114,6 +122,9 @@
     owner: "{{ netbox_user }}"
     group: "{{ netbox_group }}"
     recurse: true
+    # Do not follow .venv/bin/python to /usr/bin/python3.12 (owned by root):
+    # following it reports a change on every run.
+    follow: false
 
 # upgrade.sh (used before uv) left a pip virtualenv at venv/.
 - name: NetBox | remove the old upgrade.sh virtualenv
