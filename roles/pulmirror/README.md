@@ -296,7 +296,7 @@ solr_mirror_cron_minute: "23"
         pulmirror_domain: "pultestmirror.pulcloud.io"
         pulmirror_domains:
           - "pultestmirror.pulcloud.io"
-        pulmirror_email: "lsupport@princeton.edu"
+        pulmirror_email: "lib-it-ops@princeton.edu"
         pulmirror_use_staging: true
         pulmirror_dnsimple_oauth_token: "{{ vault_dnsimple_oauth_token }}"
 ```

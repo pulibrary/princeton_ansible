@@ -53,7 +53,7 @@ Settable variables are defined in `defaults/main.yml`.
 | ------------------------- | ------------------------ | ----------------------------------------------- |
 | `ubuntu_mirror_bwlimit`   | `20000`                  | Bandwidth limit for rsync in KB/s.              |
 | `ubuntu_mirror_cron_hour` | `*/6`                    | How often to run the sync job.                  |
-| `ubuntu_mirror_email`     | `lsupport@princeton.edu` | Admin email included in the mirror trace files. |
+| `ubuntu_mirror_email`     | `lib-it-ops@princeton.edu` | Admin email included in the mirror trace files. |
 | `ubuntu_mirror_dists_retries` | `3`                  | Post-ftpsync `dists/` passes before giving up.  |
 | `ubuntu_mirror_dists_retry_sleep` | `300`            | Seconds between `dists/` passes.                |
 
