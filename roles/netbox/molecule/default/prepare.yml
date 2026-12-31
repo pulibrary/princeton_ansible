@@ -1,0 +1,80 @@
+---
+# What production gets from elsewhere: the database (psql_client on the
+# PostgreSQL server, reached through PgCat), Redis, and uv (from the snap).
+- name: Prepare
+  hosts: all
+  become: true
+  vars:
+    molecule_uv_version: "0.13.6"
+    molecule_uv_arch: "{{ 'aarch64' if ansible_facts['architecture'] in ['aarch64', 'arm64'] else 'x86_64' }}"
+  tasks:
+    - name: Install PostgreSQL, Redis and the psycopg2 Ansible needs
+      ansible.builtin.apt:
+        name:
+          - postgresql
+          - redis-server
+          - python3-psycopg2
+          - acl
+        state: present
+        update_cache: true
+        cache_valid_time: 600
+
+    # noble's redis-server.service sets PrivateUsers=true, which systemd
+    # cannot set up inside a container ("Failed to set up user namespacing").
+    - name: Create the redis-server drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/redis-server.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Turn off PrivateUsers for redis-server
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/redis-server.service.d/container.conf
+        content: |
+          [Service]
+          PrivateUsers=false
+        mode: "0644"
+
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    # The package's own start failed and may have hit the start limit.
+    # The systemd module has no reset-failed.
+    - name: Clear the failed redis-server start  # noqa: command-instead-of-module
+      ansible.builtin.command:
+        argv: [systemctl, reset-failed, redis-server]
+      changed_when: false
+      failed_when: false
+
+    - name: Start PostgreSQL and Redis
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - postgresql
+        - redis-server
+
+    - name: Create the NetBox database user
+      community.postgresql.postgresql_user:
+        name: "{{ netbox_db_user | default('netbox') }}"
+        password: "{{ netbox_db_password }}"
+      become: true
+      become_user: postgres
+
+    - name: Create the NetBox database
+      community.postgresql.postgresql_db:
+        name: "{{ netbox_db_name | default('netbox') }}"
+        owner: "{{ netbox_db_user | default('netbox') }}"
+      become: true
+      become_user: postgres
+
+    - name: Download uv
+      ansible.builtin.unarchive:
+        src: "https://github.com/astral-sh/uv/releases/download/{{ molecule_uv_version }}/uv-{{ molecule_uv_arch }}-unknown-linux-gnu.tar.gz"
+        dest: /usr/local/bin
+        remote_src: true
+        extra_opts:
+          - --strip-components=1
+        creates: /usr/local/bin/uv

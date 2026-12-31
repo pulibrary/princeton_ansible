@@ -1,0 +1,52 @@
+---
+- name: Verify
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Check the NetBox services are running
+      ansible.builtin.command:
+        argv: [systemctl, is-active, netbox, netbox-rq, nginx]
+      register: netbox_services
+      changed_when: false
+
+    - name: Check the live symlink points at a release
+      ansible.builtin.stat:
+        path: /opt/netbox/netbox/manage.py
+      register: netbox_manage
+
+    - name: Assert the release is installed
+      ansible.builtin.assert:
+        that:
+          - netbox_manage.stat.exists
+
+    - name: Fetch the login page through nginx
+      ansible.builtin.uri:
+        url: http://127.0.0.1/login/
+        headers:
+          Host: netbox.example.org
+        return_content: true
+      register: netbox_login
+      retries: 10
+      delay: 3
+      until: netbox_login.status == 200
+
+    - name: Assert the login page is NetBox
+      ansible.builtin.assert:
+        that:
+          - "'NetBox' in netbox_login.content"
+
+    - name: Fetch the built documentation (a static file) through nginx
+      ansible.builtin.uri:
+        url: http://127.0.0.1/static/docs/index.html
+        headers:
+          Host: netbox.example.org
+        status_code: 200
+
+    - name: Check the API status endpoint answers
+      ansible.builtin.uri:
+        url: http://127.0.0.1/api/status/
+        headers:
+          Host: netbox.example.org
+          Accept: application/json
+        status_code: [200, 403]

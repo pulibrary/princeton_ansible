@@ -1,0 +1,21 @@
+# {{ ansible_managed }}
+# Based on contrib/netbox.service from NetBox {{ netbox_version }}.
+[Unit]
+Description=NetBox WSGI Service
+Documentation=https://netboxlabs.com/docs/netbox/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ netbox_user }}
+Group={{ netbox_group }}
+PIDFile=/var/tmp/netbox.pid
+WorkingDirectory={{ netbox_path }}
+ExecStart={{ netbox_path }}/.venv/bin/gunicorn --pid /var/tmp/netbox.pid --pythonpath {{ netbox_path }}/netbox --config {{ netbox_path }}/gunicorn.py netbox.wsgi
+Restart=on-failure
+RestartSec=30
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

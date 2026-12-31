@@ -1,0 +1,47 @@
+---
+netbox_public_hostname: "netbox-sbx.lib.princeton.edu"
+
+# PgCat (pool "netbox_sandbox", upstream postgres18, in
+# group_vars/nomad_pgcat/staging.yml).
+postgres_host: "postgres18-staging1.lib.princeton.edu"
+postgres_version: 18
+# psql_client connects as the postgres OS user over the local socket (peer
+# auth). group_vars/all/vars.yml sets this to the vault's admin user, which
+# does not exist as an OS user on postgres18-staging1; same override as orcid.
+postgres_admin_user: "postgres"
+application_db_name: "{{ netbox_db_name }}"
+application_dbuser_name: "{{ netbox_db_user }}"
+application_dbuser_password: "{{ netbox_db_password }}"
+application_dbuser_role_attr_flags: ""
+
+netbox_db_host: "lib-postgres-staging.princeton.edu"
+netbox_db_name: "netbox_sandbox"
+netbox_db_user: "netbox_sandbox"
+netbox_db_password: "{{ vault_netbox_sandbox_db_password }}"
+# PgCat can run on any client in the staging Nomad node pool and logs in to
+# postgres_host from that client's address. playbooks/netbox.yml resolves
+# every host in this inventory group and allows netbox_db_user from each.
+netbox_pgcat_client_group: "nomad_clients_production_staging"
+
+# lib-redis-staging1 (no AUTH). Staging apps already use 0 and 4-9.
+netbox_redis_host: "lib-redis-staging1.princeton.edu"
+netbox_redis_tasks_db: 10
+netbox_redis_caching_db: 11
+
+netbox_secret_key: "{{ vault_netbox_sandbox_secret_key }}"
+netbox_api_token_peppers:
+  1: "{{ vault_netbox_sandbox_api_token_pepper_1 }}"
+
+netbox_entra_enabled: true
+netbox_entra_client_id: "{{ vault_netbox_sandbox_entra_client_id }}"
+netbox_entra_client_secret: "{{ vault_netbox_sandbox_entra_client_secret }}"
+netbox_entra_tenant_id: "{{ vault_netbox_entra_tenant_id }}"
+
+netbox_superuser_name: "admin"
+netbox_superuser_email: "lib-it-ops@princeton.edu"
+netbox_superuser_password: "{{ vault_netbox_sandbox_superuser_password }}"
+
+# Each gunicorn thread can hold one database connection, so workers x
+# threads + 1 (RQ worker) must stay within the PgCat pool_size (8).
+netbox_gunicorn_workers: 3
+netbox_gunicorn_threads: 2

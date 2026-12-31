@@ -1,0 +1,379 @@
+---
+- name: NetBox | check required settings
+  ansible.builtin.assert:
+    that:
+      - netbox_secret_key | length >= 50
+      - netbox_api_token_peppers | length > 0
+      - netbox_db_password | length > 0
+      - netbox_superuser_password | length > 0
+    fail_msg: >-
+      Set netbox_secret_key (50+ characters), netbox_api_token_peppers,
+      netbox_db_password and netbox_superuser_password, normally from
+      group_vars/netbox/vault.yml.
+    quiet: true
+
+- name: NetBox | check Entra settings
+  ansible.builtin.assert:
+    that:
+      - netbox_entra_client_id | length > 0
+      - netbox_entra_client_secret | length > 0
+      - netbox_entra_tenant_id | length > 0
+      - "'REPLACE_ME' not in [netbox_entra_client_id, netbox_entra_client_secret, netbox_entra_tenant_id]"
+    fail_msg: >-
+      netbox_entra_enabled is true, but the Entra client id, secret or tenant
+      id is empty or still REPLACE_ME in group_vars/netbox/vault.yml.
+    quiet: true
+  when: netbox_entra_enabled | bool
+
+- name: NetBox | install system packages
+  ansible.builtin.apt:
+    name: "{{ netbox_system_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+# Same as cdh-ansible's build_dependencies role: uv from the astral-uv snap,
+# with a minimum version.
+- name: NetBox | install uv from the snap store
+  when: netbox_install_uv_snap | bool
+  block:
+    - name: NetBox | install snapd
+      ansible.builtin.apt:
+        name: snapd
+        state: present
+
+    - name: NetBox | install uv
+      community.general.snap:
+        name: astral-uv
+        classic: true
+
+- name: NetBox | check the uv version
+  when: not ansible_check_mode
+  block:
+    - name: NetBox | read the installed uv version
+      ansible.builtin.command:
+        argv: ["{{ netbox_uv }}", self, version, --short]
+      register: netbox_uv_version
+      changed_when: false
+
+    - name: NetBox | check uv meets the minimum version
+      ansible.builtin.assert:
+        that:
+          - netbox_uv_version.stdout is version(netbox_min_uv_version, '>=', version_type='semver')
+        fail_msg: "Expected uv >= {{ netbox_min_uv_version }}, got {{ netbox_uv_version.stdout }}."
+        quiet: true
+
+- name: NetBox | check the Python interpreter exists
+  ansible.builtin.stat:
+    path: "{{ netbox_python }}"
+  register: netbox_python_stat
+
+- name: NetBox | check the Python interpreter is present
+  ansible.builtin.assert:
+    that:
+      - netbox_python_stat.stat.exists
+    fail_msg: >-
+      {{ netbox_python }} is missing. NetBox {{ netbox_version }} needs Python
+      3.12 or later; set netbox_python_version to one this host provides.
+    quiet: true
+
+- name: NetBox | create the system group
+  ansible.builtin.group:
+    name: "{{ netbox_group }}"
+    system: true
+
+# The home directory holds uv's cache (~/.cache/uv).
+- name: NetBox | create the system user
+  ansible.builtin.user:
+    name: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ netbox_data_path }}"
+    create_home: false
+
+- name: NetBox | create data directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
+    mode: "0750"
+  loop:
+    - "{{ netbox_data_path }}"
+    - "{{ netbox_media_root }}"
+    - "{{ netbox_scripts_root }}"
+    - "{{ netbox_reports_root }}"
+
+- name: NetBox | download and unpack the release
+  ansible.builtin.unarchive:
+    src: "{{ netbox_archive_url }}"
+    dest: "{{ netbox_install_root }}"
+    remote_src: true
+    creates: "{{ netbox_release_path }}/netbox/manage.py"
+    owner: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
+
+# As in cdh-ansible, the app user owns the code and its virtualenv, and runs
+# uv and manage.py.
+- name: NetBox | give the app user the release directory
+  ansible.builtin.file:
+    path: "{{ netbox_release_path }}"
+    owner: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
+    recurse: true
+    # Do not follow .venv/bin/python to /usr/bin/python3.12 (owned by root):
+    # following it reports a change on every run.
+    follow: false
+
+# upgrade.sh (used before uv) left a pip virtualenv at venv/.
+- name: NetBox | remove the old upgrade.sh virtualenv
+  ansible.builtin.file:
+    path: "{{ netbox_release_path }}/venv"
+    state: absent
+
+- name: NetBox | write configuration.py
+  ansible.builtin.template:
+    src: configuration.py.j2
+    dest: "{{ netbox_release_path }}/netbox/netbox/configuration.py"
+    owner: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
+    mode: "0640"
+  no_log: true
+  notify:
+    - Restart netbox
+    - Restart netbox-rq
+
+- name: NetBox | write gunicorn.py
+  ansible.builtin.template:
+    src: gunicorn.py.j2
+    dest: "{{ netbox_release_path }}/gunicorn.py"
+    owner: "{{ netbox_user }}"
+    group: "{{ netbox_group }}"
+    mode: "0644"
+  notify: Restart netbox
+
+- name: NetBox | create the virtualenv and install dependencies with uv
+  become: true
+  become_user: "{{ netbox_user }}"
+  environment:
+    UV_NO_CACHE: "{{ '1' if netbox_uv_no_cache | bool else '0' }}"
+  block:
+    - name: NetBox | create the virtualenv with uv
+      ansible.builtin.command:
+        argv:
+          - "{{ netbox_uv }}"
+          - venv
+          - "{{ netbox_venv_path }}"
+          - "--python={{ netbox_python }}"
+          - --prompt
+          - "netbox-{{ netbox_version }}"
+          - --no-progress
+        creates: "{{ netbox_venv_path }}/pyvenv.cfg"
+
+    # NetBox's pyproject.toml reads its dependencies from requirements.txt and
+    # there is no uv.lock, so `uv sync --locked` is not possible. This is
+    # cdh-ansible's requirements.txt path (uv pip install -r).
+    - name: NetBox | install Python dependencies from requirements.txt
+      ansible.builtin.command:
+        argv:
+          - "{{ netbox_uv }}"
+          - pip
+          - install
+          - --python
+          - "{{ netbox_venv_path }}"
+          - -r
+          - "{{ netbox_release_path }}/requirements.txt"
+        chdir: "{{ netbox_release_path }}"
+      register: netbox_requirements_install
+      changed_when: >-
+        netbox_requirements_install.stderr is search('(?m)^(Installed|Uninstalled) [0-9]+ packages?')
+      notify:
+        - Restart netbox
+        - Restart netbox-rq
+
+    - name: NetBox | install additional Python packages
+      ansible.builtin.command:
+        argv: "{{ [netbox_uv, 'pip', 'install', '--python', netbox_venv_path] + netbox_local_requirements }}"
+      register: netbox_extra_install
+      changed_when: >-
+        netbox_extra_install.stderr is search('(?m)^(Installed|Uninstalled) [0-9]+ packages?')
+      when: netbox_local_requirements | length > 0
+      notify:
+        - Restart netbox
+        - Restart netbox-rq
+
+# Migrations go through PgCat, so the database path must work first. Fail
+# here with a clear message instead of halfway through.
+- name: NetBox | check the database is reachable
+  ansible.builtin.wait_for:
+    host: "{{ netbox_db_host }}"
+    port: "{{ netbox_db_port }}"
+    timeout: 10
+  when: not ansible_check_mode
+
+- name: NetBox | check Redis is reachable
+  ansible.builtin.wait_for:
+    host: "{{ netbox_redis_host }}"
+    port: "{{ netbox_redis_port }}"
+    timeout: 10
+  when: not ansible_check_mode
+
+# The steps upgrade.sh runs, as cdh-ansible's django role runs them: through
+# community.general.django_manage in the uv virtualenv.
+- name: NetBox | run Django management commands
+  become: true
+  become_user: "{{ netbox_user }}"
+  environment:
+    LANG: C.UTF-8
+    LC_ALL: C.UTF-8
+    PYTHONIOENCODING: utf-8
+    PYTHONUTF8: "1"
+  block:
+    - name: NetBox | run database migrations
+      community.general.django_manage:
+        command: migrate
+        project_path: "{{ netbox_release_path }}/netbox"
+        virtualenv: "{{ netbox_venv_path }}"
+      register: netbox_migrate
+      notify:
+        - Restart netbox
+        - Restart netbox-rq
+
+    # The in-app documentation; collectstatic warns while it is missing.
+    - name: NetBox | build the documentation
+      ansible.builtin.command:
+        argv: ["{{ netbox_venv_path }}/bin/zensical", build]
+        chdir: "{{ netbox_release_path }}"
+        creates: "{{ netbox_release_path }}/netbox/project-static/docs/index.html"
+
+    - name: NetBox | collect static files
+      community.general.django_manage:
+        command: collectstatic
+        project_path: "{{ netbox_release_path }}/netbox"
+        virtualenv: "{{ netbox_venv_path }}"
+
+    # Data maintenance upgrade.sh runs after migrating. Runs when migrations
+    # ran or dependencies changed, and on every run until it has succeeded
+    # once for this release (the marker), so a failed run is retried.
+    - name: NetBox | check whether maintenance has run for this release
+      ansible.builtin.stat:
+        path: "{{ netbox_release_path }}/.ansible-maintenance-done"
+      register: netbox_maintenance_marker
+
+    - name: NetBox | run post-upgrade maintenance
+      community.general.django_manage:
+        command: "{{ item }}"
+        project_path: "{{ netbox_release_path }}/netbox"
+        virtualenv: "{{ netbox_venv_path }}"
+      loop:
+        - trace_paths --no-input
+        - rebuild_config_context_cache
+        - remove_stale_contenttypes --no-input
+        - reindex --lazy
+        - clearsessions
+      register: netbox_maintenance
+      when: >-
+        netbox_migrate is changed
+        or netbox_requirements_install is changed
+        or not netbox_maintenance_marker.stat.exists
+
+    - name: NetBox | mark maintenance as done for this release
+      ansible.builtin.file:
+        path: "{{ netbox_release_path }}/.ansible-maintenance-done"
+        state: touch
+        owner: "{{ netbox_user }}"
+        group: "{{ netbox_group }}"
+        mode: "0644"
+      when: netbox_maintenance is not skipped
+
+- name: NetBox | point the live symlink at this release
+  ansible.builtin.file:
+    src: "{{ netbox_release_path }}"
+    dest: "{{ netbox_path }}"
+    state: link
+    force: true
+  notify:
+    - Restart netbox
+    - Restart netbox-rq
+
+- name: NetBox | install systemd units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - netbox.service
+    - netbox-rq.service
+  notify:
+    - Reload systemd
+    - Restart netbox
+    - Restart netbox-rq
+
+- name: NetBox | flush handlers so units and config are current
+  ansible.builtin.meta: flush_handlers
+
+- name: NetBox | enable and start services
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop:
+    - netbox
+    - netbox-rq
+
+# createsuperuser refuses an existing username, so this is safe to rerun:
+# "already taken" counts as no change. (A separate exists-check through
+# `manage.py shell` broke on Django 6, which prints an auto-import line.)
+- name: NetBox | create the local superuser
+  ansible.builtin.command:
+    argv:
+      - "{{ netbox_venv_path }}/bin/python"
+      - "{{ netbox_release_path }}/netbox/manage.py"
+      - createsuperuser
+      - --no-input
+      - --username
+      - "{{ netbox_superuser_name }}"
+      - --email
+      - "{{ netbox_superuser_email }}"
+  environment:
+    DJANGO_SUPERUSER_PASSWORD: "{{ netbox_superuser_password }}"
+  become: true
+  become_user: "{{ netbox_user }}"
+  register: netbox_superuser_create
+  no_log: true
+  changed_when: netbox_superuser_create.rc == 0
+  failed_when:
+    - netbox_superuser_create.rc != 0
+    - "'already taken' not in netbox_superuser_create.stderr"
+  when: not ansible_check_mode
+
+- name: NetBox | write the nginx site
+  ansible.builtin.template:
+    src: nginx-netbox.conf.j2
+    dest: /etc/nginx/sites-available/netbox.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload nginx
+
+- name: NetBox | enable the nginx site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/netbox.conf
+    dest: /etc/nginx/sites-enabled/netbox.conf
+    state: link
+  notify: Reload nginx
+
+- name: NetBox | disable the default nginx site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload nginx
+
+- name: NetBox | enable and start nginx
+  ansible.builtin.systemd_service:
+    name: nginx
+    state: started
+    enabled: true
